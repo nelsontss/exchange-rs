@@ -1,0 +1,96 @@
+# AGENTS.md
+
+Guide for coding agents working in this repository.
+
+## Project summary
+
+`exchange-rs` is a mock exchange in Rust built around the
+[`matching-engine-rs`](https://crates.io/crates/matching-engine-rs) crate. Only
+market data and participants are synthetic; sequencing, durability, recovery,
+market-data integrity and client semantics are meant to behave like a real
+venue.
+
+The system is a set of independent deployable processes (apps) sharing domain
+vocabulary and a wire contract (crates):
+
+- **Order gateway** — client REST/private WebSocket, auth, validation, routing.
+- **Engine pods** — symbols sharded across pods; one actor, engine, WAL and
+  checkpoint per symbol. One writer per symbol.
+- **Market-data gateway / book builders** — consume projected events, serve
+  public WebSocket snapshots and deltas.
+- **Control plane** — symbol registry, symbol-to-pod assignment, epochs/leases.
+- **Consumers** — archive, charts/analytics, replay/audit.
+
+Core invariants (log before ack, one writer per symbol, every state change is a
+replayed command, Kafka is a projection not the ack path, fail-stop over guess)
+are defined in the system design.
+
+## Sources of truth
+
+Read these before designing or changing behaviour:
+
+- [`docs/system-design.md`](docs/system-design.md) — architecture, invariants,
+  protocols, order path, durability, failure model, extension seams.
+- [`docs/api.md`](docs/api.md) — client-facing REST and WebSocket contract v1,
+  error codes, ordering and idempotency rules.
+- [`README.md`](README.md) — short overview and repository layout.
+
+If code and docs disagree, flag it and resolve the discrepancy rather than
+silently following one.
+
+## Repository layout
+
+```
+Cargo.toml            virtual workspace (edition 2024, resolver 3, shared lints/deps)
+crates/               reusable library crates
+  exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
+apps/                 deployable binaries (one process per app)
+  engine-pod/         symbol actors around the matching engine
+docs/                 system design and client API
+```
+
+Current state: only `engine-pod` exists and is a scaffold; there is no WAL,
+mailbox, listener, or wire contract yet. New apps and crates should be added
+only when their first slice is actually being built.
+
+## Conventions
+
+- `app` = deployable binary with `src/main.rs`; `crate` = reusable library.
+  Apps can expose a `src/lib.rs` for testing and internals.
+- Apps never depend on other apps; cross-app contracts go through shared crates
+  (for example the future `exchange-proto`).
+- Only the engine-pod side may depend on `matching-engine-rs` and WAL code.
+  Keep `exchange-domain` free of infrastructure dependencies.
+- Avoid generic dumping-ground crates such as `common` or `utils`; name crates
+  by domain concept.
+- Services are workspace packages; use `[workspace.dependencies]` and
+  `[workspace.package]` inheritance.
+- No `unsafe` (workspace lint forbids it).
+- Prices and quantities crossing the client API are decimal strings, converted
+  to integer ticks/lots internally. Never use floating point for money.
+
+## Commands
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo run -p engine-pod
+```
+
+CI runs fmt check, clippy with `-D warnings`, and the workspace tests.
+
+## Keeping docs and this file current
+
+- When a conversation with the user resolves a design question, naming
+  decision, convention, or scope change, update the relevant doc:
+  architecture/protocol/design → `docs/system-design.md`; client-facing
+  contract → `docs/api.md`; layout/commands/working rules → this file and
+  `README.md` as needed.
+- Keep `AGENTS.md` current with improvements gathered from conversations with
+  the user: new conventions, preferences, commands, pitfall warnings, and
+  changes to project state. Update the "Current state" and layout sections as
+  the repo grows; remove guidance that becomes obsolete.
+- Keep changes to docs small and surgical; do not rewrite unrelated sections.
+- Record decisions in the docs, not just in chat, so the next agent or
+  contributor can find them.

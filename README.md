@@ -2,8 +2,31 @@
 
 A mock exchange in Rust, built on [`matching-engine-rs`](https://crates.io/crates/matching-engine-rs).
 
-Status: exploratory. The use cases are not decided yet, so nothing here assumes a
-shape beyond "something that wraps the matching engine".
+Status: early. The architecture and client API are in
+[docs/system-design.md](docs/system-design.md) and [docs/api.md](docs/api.md).
+
+## Repository layout
+
+Cargo workspace with the system design's deployables as apps (binaries) and
+shared vocabulary in library crates.
+
+```
+crates/
+  exchange-domain/   pure domain types (sides, time-in-force, ...)
+apps/
+  engine-pod/        hosts symbol actors around the matching engine
+docs/                system design and client API
+```
+
+Only `engine-pod` is being built right now; the order gateway,
+market-data gateway, control plane and consumers will be added as their
+slices start.
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p engine-pod
+```
 
 ## What the engine gives us
 
