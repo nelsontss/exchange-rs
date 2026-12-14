@@ -12,10 +12,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let symbols =
         parse_symbols(&env::var("ENGINE_POD_SYMBOLS").unwrap_or_else(|_| "BTC-USD".to_string()));
+    let pod = match env::var("ENGINE_POD_MAILBOX_CAPACITY") {
+        Ok(value) => {
+            let capacity: usize = value.parse()?;
+            Pod::with_mailbox_capacity(symbols, capacity)
+        }
+        Err(_) => Pod::new(symbols),
+    };
 
     let incoming = TcpIncoming::bind(addr)?;
     let addr = incoming.local_addr()?;
-    let service = SymbolServiceServer::new(SymbolService::new(Pod::new(symbols)));
+    let service = SymbolServiceServer::new(SymbolService::new(pod));
 
     eprintln!("engine-pod listening on {addr}");
     Server::builder()

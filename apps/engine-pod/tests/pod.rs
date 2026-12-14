@@ -42,18 +42,22 @@ fn rejected(ack: SubmitAck) -> RejectCode {
     }
 }
 
-#[test]
-fn resting_order_returns_order_info() {
-    let mut pod = pod();
+#[tokio::test]
+async fn resting_order_returns_order_info() {
+    let pod = pod();
 
-    let snapshot = accepted(pod.submit(order(
-        "req-1",
-        "alice",
-        Side::Sell,
-        100,
-        5,
-        TimeInForce::Gtc,
-    )));
+    let snapshot = accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(
         snapshot,
@@ -68,27 +72,35 @@ fn resting_order_returns_order_info() {
     );
 }
 
-#[test]
-fn accepted_crossing_order_returns_only_order_info() {
-    let mut pod = pod();
+#[tokio::test]
+async fn accepted_crossing_order_returns_only_order_info() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-maker",
-        "alice",
-        Side::Sell,
-        100,
-        5,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-maker",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
-    let snapshot = accepted(pod.submit(order(
-        "req-taker",
-        "bob",
-        Side::Buy,
-        100,
-        3,
-        TimeInForce::Gtc,
-    )));
+    let snapshot = accepted(
+        pod.submit(order(
+            "req-taker",
+            "bob",
+            Side::Buy,
+            100,
+            3,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(snapshot.order_id, OrderId::new(2));
     assert_eq!(snapshot.side, Side::Buy);
@@ -96,130 +108,173 @@ fn accepted_crossing_order_returns_only_order_info() {
     assert_eq!(snapshot.quantity, 3);
 }
 
-#[test]
-fn accepted_ioc_returns_only_order_info() {
-    let mut pod = pod();
+#[tokio::test]
+async fn accepted_ioc_returns_only_order_info() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-maker",
-        "alice",
-        Side::Sell,
-        100,
-        2,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-maker",
+            "alice",
+            Side::Sell,
+            100,
+            2,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
-    let snapshot = accepted(pod.submit(order(
-        "req-taker",
-        "bob",
-        Side::Buy,
-        100,
-        5,
-        TimeInForce::Ioc,
-    )));
+    let snapshot = accepted(
+        pod.submit(order(
+            "req-taker",
+            "bob",
+            Side::Buy,
+            100,
+            5,
+            TimeInForce::Ioc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(snapshot.order_id, OrderId::new(2));
     assert_eq!(snapshot.quantity, 5);
 }
 
-#[test]
-fn engine_rejects_change_nothing() {
-    let mut pod = pod();
+#[tokio::test]
+async fn engine_rejects_change_nothing() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-maker",
-        "alice",
-        Side::Sell,
-        100,
-        2,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-maker",
+            "alice",
+            Side::Sell,
+            100,
+            2,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(
-        rejected(pod.submit(order(
-            "req-post-only",
-            "bob",
-            Side::Buy,
-            100,
-            1,
-            TimeInForce::PostOnly,
-        ))),
+        rejected(
+            pod.submit(order(
+                "req-post-only",
+                "bob",
+                Side::Buy,
+                100,
+                1,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap()
+        ),
         RejectCode::WouldCross
     );
 
     assert_eq!(
-        rejected(pod.submit(order("req-fok", "bob", Side::Buy, 100, 5, TimeInForce::Fok,))),
+        rejected(
+            pod.submit(order("req-fok", "bob", Side::Buy, 100, 5, TimeInForce::Fok,))
+                .await
+                .unwrap()
+        ),
         RejectCode::InsufficientLiquidity
     );
 
     assert_eq!(
-        rejected(pod.submit(order(
-            "req-zero",
-            "bob",
-            Side::Buy,
-            100,
-            0,
-            TimeInForce::Gtc,
-        ))),
+        rejected(
+            pod.submit(order(
+                "req-zero",
+                "bob",
+                Side::Buy,
+                100,
+                0,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap()
+        ),
         RejectCode::QuantityNotPositive
     );
 
     // Rejects consumed no order ids.
-    let snapshot = accepted(pod.submit(order(
-        "req-next",
-        "carol",
-        Side::Buy,
-        100,
-        2,
-        TimeInForce::Gtc,
-    )));
+    let snapshot = accepted(
+        pod.submit(order(
+            "req-next",
+            "carol",
+            Side::Buy,
+            100,
+            2,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
     assert_eq!(snapshot.order_id, OrderId::new(2));
 }
 
-#[test]
-fn unknown_symbol_is_rejected() {
-    let mut pod = pod();
+#[tokio::test]
+async fn unknown_symbol_is_rejected() {
+    let pod = pod();
 
     let mut eth = order("req-1", "alice", Side::Buy, 100, 1, TimeInForce::Gtc);
     eth.symbol = Symbol::from("ETH-USD");
 
-    assert_eq!(rejected(pod.submit(eth)), RejectCode::UnknownSymbol);
+    assert_eq!(
+        rejected(pod.submit(eth).await.unwrap()),
+        RejectCode::UnknownSymbol
+    );
 }
 
-#[test]
-fn quantity_overflow_is_rejected() {
-    let mut pod = pod();
+#[tokio::test]
+async fn quantity_overflow_is_rejected() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-1",
-        "alice",
-        Side::Sell,
-        100,
-        u64::MAX,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            u64::MAX,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(
-        rejected(pod.submit(order("req-2", "bob", Side::Sell, 100, 1, TimeInForce::Gtc,))),
+        rejected(
+            pod.submit(order("req-2", "bob", Side::Sell, 100, 1, TimeInForce::Gtc,))
+                .await
+                .unwrap()
+        ),
         RejectCode::QuantityOverflow
     );
 }
 
-#[test]
-fn symbols_have_independent_engines() {
-    let mut pod = Pod::new(vec![Symbol::from(BTC), Symbol::from("ETH-USD")]);
+#[tokio::test]
+async fn symbols_have_independent_engines() {
+    let pod = Pod::new(vec![Symbol::from(BTC), Symbol::from("ETH-USD")]);
 
-    let btc = accepted(pod.submit(order(
-        "req-btc",
-        "alice",
-        Side::Buy,
-        100,
-        1,
-        TimeInForce::Gtc,
-    )));
+    let btc = accepted(
+        pod.submit(order(
+            "req-btc",
+            "alice",
+            Side::Buy,
+            100,
+            1,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
     let mut eth_order = order("req-eth", "alice", Side::Buy, 50, 1, TimeInForce::Gtc);
     eth_order.symbol = Symbol::from("ETH-USD");
-    let eth = accepted(pod.submit(eth_order));
+    let eth = accepted(pod.submit(eth_order).await.unwrap());
 
     assert_eq!(btc.order_id, OrderId::new(1));
     assert_eq!(eth.order_id, OrderId::new(1));
@@ -250,21 +305,25 @@ fn cancel_rejected(ack: CancelAck) -> CancelRejectCode {
     }
 }
 
-#[test]
-fn live_order_can_be_cancelled_by_its_owner() {
-    let mut pod = pod();
+#[tokio::test]
+async fn live_order_can_be_cancelled_by_its_owner() {
+    let pod = pod();
 
-    let placed = accepted(pod.submit(order(
-        "req-1",
-        "alice",
-        Side::Sell,
-        100,
-        5,
-        TimeInForce::Gtc,
-    )));
+    let placed = accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
     assert_eq!(placed.order_id, OrderId::new(1));
 
-    let snapshot = cancelled(pod.cancel(cancel_request("alice", 1)));
+    let snapshot = cancelled(pod.cancel(cancel_request("alice", 1)).await.unwrap());
     assert_eq!(
         snapshot,
         OrderSnapshot {
@@ -279,101 +338,121 @@ fn live_order_can_be_cancelled_by_its_owner() {
 
     // The order is no longer live.
     assert_eq!(
-        cancel_rejected(pod.cancel(cancel_request("alice", 1))),
+        cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
         CancelRejectCode::OrderNotActive
     );
 }
 
-#[test]
-fn cancel_removes_liquidity_from_the_book() {
-    let mut pod = pod();
+#[tokio::test]
+async fn cancel_removes_liquidity_from_the_book() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-1",
-        "alice",
-        Side::Sell,
-        100,
-        5,
-        TimeInForce::Gtc,
-    )));
-    cancelled(pod.cancel(cancel_request("alice", 1)));
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    cancelled(pod.cancel(cancel_request("alice", 1)).await.unwrap());
 
     // With the maker gone, a fill-or-kill buy cannot fill.
     assert_eq!(
-        rejected(pod.submit(order("req-fok", "bob", Side::Buy, 100, 5, TimeInForce::Fok,))),
+        rejected(
+            pod.submit(order("req-fok", "bob", Side::Buy, 100, 5, TimeInForce::Fok,))
+                .await
+                .unwrap()
+        ),
         RejectCode::InsufficientLiquidity
     );
 }
 
-#[test]
-fn cancelling_a_filled_order_is_not_active() {
-    let mut pod = pod();
+#[tokio::test]
+async fn cancelling_a_filled_order_is_not_active() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-maker",
-        "alice",
-        Side::Sell,
-        100,
-        2,
-        TimeInForce::Gtc,
-    )));
-    accepted(pod.submit(order(
-        "req-taker",
-        "bob",
-        Side::Buy,
-        100,
-        2,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-maker",
+            "alice",
+            Side::Sell,
+            100,
+            2,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    accepted(
+        pod.submit(order(
+            "req-taker",
+            "bob",
+            Side::Buy,
+            100,
+            2,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(
-        cancel_rejected(pod.cancel(cancel_request("alice", 1))),
+        cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
         CancelRejectCode::OrderNotActive
     );
 }
 
-#[test]
-fn unknown_order_cancel_is_not_found() {
-    let mut pod = pod();
+#[tokio::test]
+async fn unknown_order_cancel_is_not_found() {
+    let pod = pod();
 
     assert_eq!(
-        cancel_rejected(pod.cancel(cancel_request("alice", 99))),
+        cancel_rejected(pod.cancel(cancel_request("alice", 99)).await.unwrap()),
         CancelRejectCode::OrderNotFound
     );
 }
 
-#[test]
-fn another_participant_cannot_cancel_the_order() {
-    let mut pod = pod();
+#[tokio::test]
+async fn another_participant_cannot_cancel_the_order() {
+    let pod = pod();
 
-    accepted(pod.submit(order(
-        "req-1",
-        "alice",
-        Side::Sell,
-        100,
-        5,
-        TimeInForce::Gtc,
-    )));
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
 
     assert_eq!(
-        cancel_rejected(pod.cancel(cancel_request("bob", 1))),
+        cancel_rejected(pod.cancel(cancel_request("bob", 1)).await.unwrap()),
         CancelRejectCode::OrderNotFound
     );
 
     // A failed ownership check does not make the order inactive.
-    let snapshot = cancelled(pod.cancel(cancel_request("alice", 1)));
+    let snapshot = cancelled(pod.cancel(cancel_request("alice", 1)).await.unwrap());
     assert_eq!(snapshot.order_id, OrderId::new(1));
 }
 
-#[test]
-fn cancel_for_unknown_symbol_is_rejected() {
-    let mut pod = pod();
+#[tokio::test]
+async fn cancel_for_unknown_symbol_is_rejected() {
+    let pod = pod();
 
     let mut cancel = cancel_request("alice", 1);
     cancel.symbol = Symbol::from("ETH-USD");
 
     assert_eq!(
-        cancel_rejected(pod.cancel(cancel)),
+        cancel_rejected(pod.cancel(cancel).await.unwrap()),
         CancelRejectCode::UnknownSymbol
     );
 }

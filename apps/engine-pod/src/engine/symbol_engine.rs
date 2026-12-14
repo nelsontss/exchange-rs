@@ -14,6 +14,12 @@ use super::order::{
 
 type MatchingEngine = Engine<i64, u64>;
 
+/// The command surface a symbol actor drives.
+pub(crate) trait SymbolCommands: Send + 'static {
+    fn submit(&mut self, order: &Order) -> SubmitAck;
+    fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck;
+}
+
 /// One symbol's matching engine and order registry.
 pub(crate) struct SymbolEngine {
     #[allow(dead_code)] // used once outputs and checkpoints need the symbol
@@ -85,6 +91,16 @@ impl SymbolEngine {
             },
             _ => panic!("unhandled matching engine cancel error"),
         }
+    }
+}
+
+impl SymbolCommands for SymbolEngine {
+    fn submit(&mut self, order: &Order) -> SubmitAck {
+        SymbolEngine::submit(self, order)
+    }
+
+    fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck {
+        SymbolEngine::cancel(self, cancel)
     }
 }
 

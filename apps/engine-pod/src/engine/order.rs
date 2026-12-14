@@ -139,3 +139,12 @@ impl CancelRejectCode {
         }
     }
 }
+
+/// A command that could not be accepted into a symbol's mailbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandError {
+    /// The symbol's bounded mailbox is full; retry later.
+    Overloaded,
+    /// The symbol's actor stopped; the symbol is unavailable.
+    Unavailable,
+}

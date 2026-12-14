@@ -1,7 +1,5 @@
 //! gRPC adapter exposing the pod's command surface.
 
-use std::sync::Mutex;
-
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use exchange_proto::exchange::v1::{
     self, CancelOrderRequest, CancelOrderResponse, CancelRejection, OrderInfo, SubmitOrderRequest,
@@ -11,20 +9,19 @@ use exchange_proto::exchange::v1::{
 use tonic::{Request, Response, Status};
 
 use crate::engine::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, RejectCode, SubmitAck,
+    CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, OrderSnapshot, Pod,
+    RejectCode, SubmitAck,
 };
 
 /// The pod's gRPC service implementation.
 pub struct SymbolService {
-    pod: Mutex<Pod>,
+    pod: Pod,
 }
 
 impl SymbolService {
     /// Wraps a pod in the gRPC service.
     pub fn new(pod: Pod) -> Self {
-        Self {
-            pod: Mutex::new(pod),
-        }
+        Self { pod }
     }
 }
 
@@ -36,8 +33,7 @@ impl v1::symbol_service_server::SymbolService for SymbolService {
     ) -> Result<Response<SubmitOrderResponse>, Status> {
         let request = request.into_inner();
         let order = to_order(request)?;
-        let ack = self.pod.lock().expect("pod lock poisoned").submit(order);
-        Ok(Response::new(submit_response(ack)))
+        submit_result(self.pod.submit(order).await)
     }
 
     async fn cancel_order(
@@ -46,8 +42,7 @@ impl v1::symbol_service_server::SymbolService for SymbolService {
     ) -> Result<Response<CancelOrderResponse>, Status> {
         let request = request.into_inner();
         let cancel = to_cancel_request(request)?;
-        let ack = self.pod.lock().expect("pod lock poisoned").cancel(cancel);
-        Ok(Response::new(cancel_response(ack)))
+        cancel_result(self.pod.cancel(cancel).await)
     }
 }
 
@@ -96,6 +91,34 @@ fn parse_time_in_force(value: i32) -> Result<TimeInForce, Status> {
             Err(Status::invalid_argument("time_in_force is required"))
         }
         Err(_) => Err(Status::invalid_argument("unknown time_in_force")),
+    }
+}
+
+fn submit_result(
+    result: Result<SubmitAck, CommandError>,
+) -> Result<Response<SubmitOrderResponse>, Status> {
+    match result {
+        Ok(ack) => Ok(Response::new(submit_response(ack))),
+        Err(CommandError::Overloaded) => Ok(Response::new(SubmitOrderResponse {
+            outcome: Some(submit_order_response::Outcome::Rejected(SubmitRejection {
+                code: submit_rejection::Code::Overloaded as i32,
+            })),
+        })),
+        Err(CommandError::Unavailable) => Err(Status::unavailable("symbol is unavailable")),
+    }
+}
+
+fn cancel_result(
+    result: Result<CancelAck, CommandError>,
+) -> Result<Response<CancelOrderResponse>, Status> {
+    match result {
+        Ok(ack) => Ok(Response::new(cancel_response(ack))),
+        Err(CommandError::Overloaded) => Ok(Response::new(CancelOrderResponse {
+            outcome: Some(cancel_order_response::Outcome::Rejected(CancelRejection {
+                code: cancel_rejection::Code::Overloaded as i32,
+            })),
+        })),
+        Err(CommandError::Unavailable) => Err(Status::unavailable("symbol is unavailable")),
     }
 }
 

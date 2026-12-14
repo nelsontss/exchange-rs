@@ -51,14 +51,15 @@ docs/                 system design and client API
 ```
 
 Current state: `exchange-domain`, `exchange-proto` and `engine-pod` exist.
-`engine-pod` has a transport-free `Pod` core (`submit`/`cancel` per
-`SymbolEngine`, with an order registry) and a gRPC `SymbolService` adapter
-exposing unary `SubmitOrder` and `CancelOrder`. Engine execution events are
-not consumed or returned yet; fills and other state are expected over the
-websocket/report path later. There is no WAL, mailbox, report stream, or
-durability yet; the gRPC service holds the pod behind a mutex until per-symbol
-actors land. New apps and crates should be added only when their first slice
-is actually being built.
+`engine-pod` has a transport-free `Pod` that routes each symbol to its own
+actor thread and bounded mailbox; each actor exclusively owns a `SymbolEngine`
+(matching engine + order registry). The gRPC `SymbolService` adapter exposes
+unary `SubmitOrder`/`CancelOrder`, uses non-blocking mailbox `try_send`, and
+returns `Overloaded` when a symbol's mailbox is full. Engine execution events
+are not consumed or returned yet; fills and other state are expected over the
+websocket/report path later. There is no WAL, report stream, or durability
+yet. New apps and crates should be added only when their first slice is
+actually being built.
 
 ## Conventions
 

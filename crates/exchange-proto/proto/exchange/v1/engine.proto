@@ -49,6 +49,7 @@ message SubmitRejection {
     CODE_INSUFFICIENT_LIQUIDITY = 4;
     CODE_QUANTITY_OVERFLOW = 5;
     CODE_ID_EXHAUSTED = 6;
+    CODE_OVERLOADED = 7;
   }
 
   Code code = 1;
@@ -74,6 +75,7 @@ message CancelRejection {
     CODE_UNKNOWN_SYMBOL = 1;
     CODE_ORDER_NOT_FOUND = 2;
     CODE_ORDER_NOT_ACTIVE = 3;
+    CODE_OVERLOADED = 4;
   }
 
   Code code = 1;

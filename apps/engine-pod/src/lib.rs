@@ -7,6 +7,7 @@ mod engine;
 mod grpc;
 
 pub use engine::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, RejectCode, SubmitAck,
+    CancelAck, CancelRejectCode, CancelRequest, CommandError, DEFAULT_MAILBOX_CAPACITY, Order,
+    OrderSnapshot, Pod, RejectCode, SubmitAck,
 };
 pub use grpc::SymbolService;

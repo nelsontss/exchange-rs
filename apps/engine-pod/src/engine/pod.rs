@@ -1,58 +1,88 @@
-//! The pod facade: routes orders to per-symbol state.
+//! The pod facade: routes commands to per-symbol actors.
 
 use std::collections::BTreeMap;
 
 use exchange_domain::Symbol;
 
-use super::order::{CancelAck, CancelRejectCode, CancelRequest, Order, RejectCode, SubmitAck};
-use super::symbol_engine::SymbolEngine;
+use super::order::{
+    CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, RejectCode, SubmitAck,
+};
+use super::symbol_actor::SymbolHandle;
+use super::symbol_engine::{SymbolCommands, SymbolEngine};
 
-/// Hosts one matching engine per configured symbol.
-///
-/// This first slice applies commands in memory. It does not yet persist a WAL
-/// or sequence commands.
+/// Default number of commands a symbol actor may have queued.
+pub const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
+
+/// Hosts one matching engine thread per configured symbol.
 pub struct Pod {
-    symbols: BTreeMap<Symbol, SymbolEngine>,
+    symbols: BTreeMap<Symbol, SymbolHandle>,
 }
 
 impl Pod {
-    /// Creates a pod with an empty engine for each configured symbol.
+    /// Creates a pod with one actor per symbol and the default mailbox capacity.
     ///
     /// # Panics
     ///
     /// Panics when the same symbol is configured twice.
     pub fn new(symbols: Vec<Symbol>) -> Self {
-        let mut state = BTreeMap::new();
+        Self::with_mailbox_capacity(symbols, DEFAULT_MAILBOX_CAPACITY)
+    }
+
+    /// Creates a pod with one actor per symbol and the given mailbox capacity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the same symbol is configured twice or `mailbox_capacity` is
+    /// zero.
+    pub fn with_mailbox_capacity(symbols: Vec<Symbol>, mailbox_capacity: usize) -> Self {
+        Self::with_engines(symbols, mailbox_capacity, |symbol| {
+            SymbolEngine::new(symbol.clone())
+        })
+    }
+
+    pub(crate) fn with_engines<E, F>(
+        symbols: Vec<Symbol>,
+        mailbox_capacity: usize,
+        mut factory: F,
+    ) -> Self
+    where
+        E: SymbolCommands,
+        F: FnMut(&Symbol) -> E,
+    {
+        let mut handles = BTreeMap::new();
         for symbol in symbols {
-            let previous = state.insert(symbol.clone(), SymbolEngine::new(symbol.clone()));
+            let handle = SymbolHandle::spawn(&symbol, mailbox_capacity, factory(&symbol));
+            let previous = handles.insert(symbol.clone(), handle);
             assert!(previous.is_none(), "duplicate symbol config: {symbol}");
         }
-        Self { symbols: state }
+        Self { symbols: handles }
     }
 
-    /// Applies one order command to its symbol.
+    /// Sends an order to its symbol's mailbox and awaits the result.
     ///
-    /// Returns the command's disposition; the matching engine's events are
-    /// consumed to keep the symbol's order registry and snapshot current.
-    pub fn submit(&mut self, order: Order) -> SubmitAck {
-        let Some(symbol) = self.symbols.get_mut(&order.symbol) else {
-            return SubmitAck::Rejected {
+    /// A full mailbox returns [`CommandError::Overloaded`] immediately without
+    /// waiting for space. A stopped symbol returns [`CommandError::Unavailable`].
+    pub async fn submit(&self, order: Order) -> Result<SubmitAck, CommandError> {
+        let Some(handle) = self.symbols.get(&order.symbol) else {
+            return Ok(SubmitAck::Rejected {
                 code: RejectCode::UnknownSymbol,
-            };
+            });
         };
-        symbol.submit(&order)
+        let reply = handle.try_submit(order)?;
+        reply.await.map_err(|_| CommandError::Unavailable)
     }
 
-    /// Applies one cancel command to its symbol.
+    /// Sends a cancel to its symbol's mailbox and awaits the result.
     ///
-    /// Returns the cancellation result; the order must belong to the
-    /// requesting participant.
-    pub fn cancel(&mut self, cancel: CancelRequest) -> CancelAck {
-        let Some(symbol) = self.symbols.get_mut(&cancel.symbol) else {
-            return CancelAck::Rejected {
+    /// A full mailbox returns [`CommandError::Overloaded`] immediately without
+    /// waiting for space. A stopped symbol returns [`CommandError::Unavailable`].
+    pub async fn cancel(&self, cancel: CancelRequest) -> Result<CancelAck, CommandError> {
+        let Some(handle) = self.symbols.get(&cancel.symbol) else {
+            return Ok(CancelAck::Rejected {
                 code: CancelRejectCode::UnknownSymbol,
-            };
+            });
         };
-        symbol.cancel(&cancel)
+        let reply = handle.try_cancel(cancel)?;
+        reply.await.map_err(|_| CommandError::Unavailable)
     }
 }
