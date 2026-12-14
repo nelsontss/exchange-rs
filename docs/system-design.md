@@ -132,7 +132,7 @@ flowchart LR
 | Component | Owns | Must not |
 | --- | --- | --- |
 | Order gateway | connections, auth, rate limit, stateless validation, symbol routing | read engines, hold authoritative order state |
-| Symbol actor | its WAL, engine, sequence, client-id registry, checkpoint | touch another symbol's state |
+| Symbol actor | its WAL, engine, sequence, order registry, checkpoint | touch another symbol's state |
 | Projector | event batches to Kafka per symbol | block the actor when Kafka is slow |
 | Snapshotter | versioned checkpoint sets in object store | mutate live state |
 | Control plane | symbol registry, symbol → pod assignment, epochs/leases | be on the order path |
@@ -184,7 +184,9 @@ After a symbol moves, in-flight commands fail cleanly and the client retries.
 **Wire contract.** A shared `exchange-proto` crate defines `Command`, `Ack`,
 `Report`, `MarketEvent` and the control-plane messages. Protobuf field numbers
 are the versioning mechanism; breaking changes get a new service version, not
-a silent field reuse.
+a silent field reuse. The first slice defines `exchange.v1.SymbolService` with
+unary `SubmitOrder` and `CancelOrder`; report and market-data messages are
+added as those paths are built.
 
 **Fallback if gRPC overhead matters.** The data plane sits behind a
 `Transport` trait. If measurement shows gRPC is a large fraction of the ack
@@ -243,7 +245,7 @@ sequenceDiagram
 3. The `201` is returned after apply. Reports go back to the gateway on the
    report stream and are pushed to the client's private WebSocket; they do not
    pass through Kafka. Fills may arrive before the `201`; clients correlate by
-   `request_id` and `client_order_id`.
+   `request_id`, then by `order_id`.
 4. Events are handed to the projector asynchronously. If Kafka lags, the
    projector falls back to replaying the WAL; the actor never blocks.
 
@@ -284,8 +286,9 @@ flowchart TB
 - One OS thread per symbol; the fsync blocks that symbol only.
 - The WAL is short-lived: it covers the unshipped tail plus the checkpoint
   interval, then it is trimmed.
-- The checkpoint holds the engine `Checkpoint`, the client-id registry,
-  `last_symbol_seq` and the last shipped Kafka offset.
+- The checkpoint holds the engine `Checkpoint`, the order registry (participant,
+  request id, idempotency outcomes), `last_symbol_seq` and the last shipped
+  Kafka offset.
 - A full mailbox returns `Overloaded` for that symbol only.
 
 ## 8. Ordering
@@ -303,7 +306,7 @@ merges by `(ts, pod, symbol_seq)`.
 ## 9. Durability and recovery
 
 - **WAL record**: version, length, CRC, `symbol_seq`, `ts`, participant,
-  `client_id`, operation, payload.
+  `request_id`, operation, payload.
 - **Group commit** inside the symbol: drain the mailbox, append the batch, one
   `fdatasync`, apply, ack.
 - **Ack after fsync and apply.** Never before.

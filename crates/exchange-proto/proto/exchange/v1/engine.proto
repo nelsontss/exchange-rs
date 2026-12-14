@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package exchange.v1;
+
+service SymbolService {
+  rpc SubmitOrder(SubmitOrderRequest) returns (SubmitOrderResponse);
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+}
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BUY = 1;
+  SIDE_SELL = 2;
+}
+
+enum TimeInForce {
+  TIME_IN_FORCE_UNSPECIFIED = 0;
+  TIME_IN_FORCE_GTC = 1;
+  TIME_IN_FORCE_POST_ONLY = 2;
+  TIME_IN_FORCE_IOC = 3;
+  TIME_IN_FORCE_FOK = 4;
+}
+
+message OrderInfo {
+  string order_id = 1;
+  string symbol = 2;
+  Side side = 3;
+  int64 price_ticks = 4;
+  uint64 quantity_lots = 5;
+  TimeInForce time_in_force = 6;
+}
+
+message SubmitOrderRequest {
+  string request_id = 1;
+  string participant = 2;
+  string symbol = 3;
+  Side side = 4;
+  int64 price_ticks = 5;
+  uint64 quantity_lots = 6;
+  TimeInForce time_in_force = 7;
+}
+
+message SubmitRejection {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    CODE_UNKNOWN_SYMBOL = 1;
+    CODE_QUANTITY_NOT_POSITIVE = 2;
+    CODE_WOULD_CROSS = 3;
+    CODE_INSUFFICIENT_LIQUIDITY = 4;
+    CODE_QUANTITY_OVERFLOW = 5;
+    CODE_ID_EXHAUSTED = 6;
+  }
+
+  Code code = 1;
+}
+
+message SubmitOrderResponse {
+  oneof outcome {
+    OrderInfo accepted = 1;
+    SubmitRejection rejected = 2;
+  }
+}
+
+message CancelOrderRequest {
+  string request_id = 1;
+  string participant = 2;
+  string symbol = 3;
+  string order_id = 4;
+}
+
+message CancelRejection {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    CODE_UNKNOWN_SYMBOL = 1;
+    CODE_ORDER_NOT_FOUND = 2;
+    CODE_ORDER_NOT_ACTIVE = 3;
+  }
+
+  Code code = 1;
+}
+
+message CancelOrderResponse {
+  oneof outcome {
+    OrderInfo cancelled = 1;
+    CancelRejection rejected = 2;
+  }
+}

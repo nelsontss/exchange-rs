@@ -4,6 +4,9 @@ A mock exchange in Rust, built on [`matching-engine-rs`](https://crates.io/crate
 
 Status: early. The architecture and client API are in
 [docs/system-design.md](docs/system-design.md) and [docs/api.md](docs/api.md).
+`engine-pod` implements the in-memory submit and cancel slice behind a unary
+gRPC `SymbolService` (`SubmitOrder` / `CancelOrder`); there is no WAL or report
+stream yet.
 
 ## Repository layout
 
@@ -13,8 +16,9 @@ shared vocabulary in library crates.
 ```
 crates/
   exchange-domain/   pure domain types (sides, time-in-force, ...)
+  exchange-proto/    protobuf / gRPC wire contract
 apps/
-  engine-pod/        hosts symbol actors around the matching engine
+  engine-pod/        hosts symbol engines around the matching engine
 docs/                system design and client API
 ```
 
@@ -27,6 +31,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p engine-pod
 ```
+
+`engine-pod` listens on `ENGINE_POD_ADDR` (default `127.0.0.1:50051`) for
+`ENGINE_POD_SYMBOLS` (comma-separated, default `BTC-USD`).
 
 ## What the engine gives us
 

@@ -2,8 +2,25 @@
 //!
 //! This crate is pure domain logic: no I/O, no async runtime, no wire types.
 
+mod ids;
+
+pub use ids::{OrderId, ParticipantId, RequestId, Symbol};
+
 use std::fmt;
 use std::str::FromStr;
+
+/// The state of an order after a command has been applied.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum OrderStatus {
+    /// Resting on the book with no fills yet.
+    Open,
+    /// Resting on the book after at least one fill.
+    PartiallyFilled,
+    /// Fully filled; terminal.
+    Filled,
+    /// Cancelled with quantity remaining; terminal.
+    Cancelled,
+}
 
 /// Which side of the book an order trades on.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

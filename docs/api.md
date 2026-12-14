@@ -12,8 +12,10 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
 - **Prices and quantities** are decimal strings in human units (`"100.50"`,
   `"0.001"`), never floating point numbers. The venue validates them against
   the symbol's tick and lot and converts to integer ticks/lots internally.
-- **Identifiers** (`order_id`, `fill_id`, `request_id`, `client_order_id`,
-  `event_id`, `next_cursor`) are strings.
+- **Identifiers** (`order_id`, `fill_id`, `request_id`, `event_id`,
+  `next_cursor`) are strings. Clients use `request_id` for retries and the
+  venue-assigned `order_id` for all later operations; there are no
+  client-chosen order ids in v1.
 - **Offsets** are non-negative JSON integers, per symbol, contiguous, and
   increase by one per market-data record.
 - **Timestamps** (`ts`) are RFC 3339 in UTC with microseconds, e.g.
@@ -59,7 +61,6 @@ on `order_not_active`.
 | 404 | `order_not_found` | no order with that id for this participant |
 | 404 | `unknown_symbol` | symbol does not exist (path endpoints) |
 | 409 | `request_id_conflict` | same `request_id` reused with a different payload |
-| 409 | `duplicate_client_order_id` | `client_order_id` already used by this participant |
 | 409 | `order_not_active` | cancel target is already filled or cancelled |
 | 422 | `unknown_symbol` | submit for a symbol that does not exist |
 | 422 | `symbol_halted` | symbol is not accepting orders |
@@ -108,7 +109,6 @@ A rejected command changes nothing and creates no order.
 ```json
 {
   "request_id": "req-001",
-  "client_order_id": "ord-001",
   "symbol": "BTC-USD",
   "side": "buy",
   "price": "100.50",
@@ -120,7 +120,6 @@ A rejected command changes nothing and creates no order.
 | Field | Required | Notes |
 | --- | --- | --- |
 | `request_id` | yes | 1–64 chars `[A-Za-z0-9_.:-]`; idempotency key |
-| `client_order_id` | yes | 1–64 chars; unique per participant, never reused |
 | `symbol` | yes | must exist and be `trading` |
 | `side` | yes | `buy` or `sell` |
 | `price` | yes | decimal string; on tick and in band |
@@ -134,27 +133,22 @@ Response `201 Created`:
   "request_id": "req-001",
   "order": {
     "order_id": "12",
-    "client_order_id": "ord-001",
     "symbol": "BTC-USD",
     "side": "buy",
     "price": "100.50",
     "quantity": "1.5",
     "time_in_force": "gtc",
-    "status": "open",
-    "filled_quantity": "0",
-    "remaining_quantity": "1.5",
-    "created_at": "2026-12-14T12:00:00.123456Z",
-    "updated_at": "2026-12-14T12:00:00.123456Z"
+    "created_at": "2026-12-14T12:00:00.123456Z"
   },
   "ts": "2026-12-14T12:00:00.123456Z"
 }
 ```
 
-`status` is the state immediately after the command is applied, so an IOC or
-FOK order that fully fills returns `filled`, and an IOC order with an unfilled
-remainder returns `cancelled` with `remaining_quantity` equal to the cancelled
-quantity. Fills are not embedded in the response; they are on the private
-WebSocket and in `GET /v1/fills`.
+The `201` confirms that the order was accepted. It returns the submitted terms
+and the assigned `order_id`, not execution state. Status, fills, cancellations
+and done are delivered on the private WebSocket (Section 6) and can be queried
+later; a marketable or IOC order that trades immediately still gets the same
+accepted response.
 
 The `201` is returned only after the command is in the WAL, fsynced, and
 applied. A `504` or a dropped connection means the outcome is unknown: retry
@@ -173,11 +167,22 @@ Response `200 OK`:
 ```json
 {
   "request_id": "req-002",
-  "order": { "order_id": "12", "status": "cancelled", "...": "..." },
-  "cancelled_quantity": "1.5",
+  "order": {
+    "order_id": "12",
+    "symbol": "BTC-USD",
+    "side": "buy",
+    "price": "100.50",
+    "quantity": "1.5",
+    "time_in_force": "gtc",
+    "created_at": "2026-12-14T12:00:00.123456Z"
+  },
   "ts": "2026-12-14T12:00:02.000000Z"
 }
 ```
+
+The `200` confirms that the live order was cancelled and carries the order's
+submitted terms, not execution state. The cancelled quantity and cancel `done`
+report are delivered on the private WebSocket.
 
 Errors: `404 order_not_found`, `409 order_not_active`. An idempotent retry with
 the same `request_id` returns the original `200`, even after the order is
@@ -212,7 +217,6 @@ terminal. A new `request_id` against a terminal order returns
       "fill_id": "fill-0000000012-0",
       "request_id": "req-001",
       "order_id": "12",
-      "client_order_id": "ord-001",
       "symbol": "BTC-USD",
       "price": "100.50",
       "quantity": "0.5",
@@ -411,7 +415,6 @@ Rejected submit or cancel:
   "request_id": "req-003",
   "symbol": "BTC-USD",
   "order_id": null,
-  "client_order_id": "ord-003",
   "code": "would_cross",
   "message": "post-only order would cross the book",
   "ts": "2026-12-14T12:00:00.123456Z"
@@ -440,7 +443,6 @@ Fill:
   "fill_id": "fill-0000000012-0",
   "request_id": "req-001",
   "order_id": "12",
-  "client_order_id": "ord-001",
   "symbol": "BTC-USD",
   "price": "100.50",
   "quantity": "0.5",
@@ -458,7 +460,6 @@ Order finished:
   "type": "done",
   "event_id": "evt-...",
   "order_id": "12",
-  "client_order_id": "ord-001",
   "symbol": "BTC-USD",
   "reason": "filled",
   "filled_quantity": "1.5",
@@ -483,7 +484,8 @@ Order finished:
   and `cancel_ack`; they exist so a WebSocket-first client can observe the same
   events, and so a retry/reconnect has a consistent view.
 - Fills may arrive before the REST response returns. Correlate by
-  `request_id` and `client_order_id`, never by arrival order.
+  `request_id` (including for a fill that arrives before the `201`) and
+  `order_id` thereafter, never by arrival order.
 
 ## 7. Order lifecycle and idempotency
 
@@ -506,12 +508,13 @@ stateDiagram-v2
 - A rejected submit creates no order and leaves no state.
 - `remaining_quantity` is the unexecuted quantity; for a `cancelled` order it is
   the quantity that was cancelled.
-- `client_order_id` is unique per participant and never reused, including after
-  the order is terminal. Reuse returns `409 duplicate_client_order_id`.
-- `request_id` is the idempotency key for both submit and cancel:
+- `request_id` is the idempotency key for both submit and cancel, scoped to the
+  participant:
   - same `request_id` and same payload → the original response, including after
     the order is terminal;
-  - same `request_id` and a different payload → `409 request_id_conflict`.
+  - same `request_id` and a different payload → `409 request_id_conflict`;
+  - a new `request_id` is a new order. Clients that retry after an unknown
+    outcome must reuse the original `request_id`.
 - Gateway-level rejections (`invalid_request`, `rate_limited`, `overloaded`)
   are not sequenced and are not stored; retry them with the same `request_id`
   once the condition clears.

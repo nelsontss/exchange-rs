@@ -44,21 +44,28 @@ silently following one.
 Cargo.toml            virtual workspace (edition 2024, resolver 3, shared lints/deps)
 crates/               reusable library crates
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
+  exchange-proto/     protobuf / gRPC wire contract shared across apps
 apps/                 deployable binaries (one process per app)
-  engine-pod/         symbol actors around the matching engine
+  engine-pod/         symbol engines around the matching engine + gRPC service
 docs/                 system design and client API
 ```
 
-Current state: only `engine-pod` exists and is a scaffold; there is no WAL,
-mailbox, listener, or wire contract yet. New apps and crates should be added
-only when their first slice is actually being built.
+Current state: `exchange-domain`, `exchange-proto` and `engine-pod` exist.
+`engine-pod` has a transport-free `Pod` core (`submit`/`cancel` per
+`SymbolEngine`, with an order registry) and a gRPC `SymbolService` adapter
+exposing unary `SubmitOrder` and `CancelOrder`. Engine execution events are
+not consumed or returned yet; fills and other state are expected over the
+websocket/report path later. There is no WAL, mailbox, report stream, or
+durability yet; the gRPC service holds the pod behind a mutex until per-symbol
+actors land. New apps and crates should be added only when their first slice
+is actually being built.
 
 ## Conventions
 
 - `app` = deployable binary with `src/main.rs`; `crate` = reusable library.
   Apps can expose a `src/lib.rs` for testing and internals.
 - Apps never depend on other apps; cross-app contracts go through shared crates
-  (for example the future `exchange-proto`).
+  (such as `exchange-proto`).
 - Only the engine-pod side may depend on `matching-engine-rs` and WAL code.
   Keep `exchange-domain` free of infrastructure dependencies.
 - Avoid generic dumping-ground crates such as `common` or `utils`; name crates

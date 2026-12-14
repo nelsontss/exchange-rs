@@ -9,4 +9,7 @@ workspace = true
 
 [dependencies]
 exchange-domain.workspace = true
+exchange-proto.workspace = true
 matching-engine-rs.workspace = true
+tokio.workspace = true
+tonic.workspace = true
