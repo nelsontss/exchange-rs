@@ -1,0 +1,529 @@
+# exchange-rs — client API v1
+
+Status: draft, 2026-12-14. Scope: the public client-facing API. The internal
+gateway ↔ pod protocol is in [system-design.md](system-design.md).
+
+## 1. Conventions
+
+- **REST base**: `https://api.exchange.local/v1`
+- **Market data WebSocket**: `wss://api.exchange.local/v1/ws/market`
+- **Private WebSocket**: `wss://api.exchange.local/v1/ws/private`
+- **Encoding**: JSON, UTF-8. Unknown fields are ignored.
+- **Prices and quantities** are decimal strings in human units (`"100.50"`,
+  `"0.001"`), never floating point numbers. The venue validates them against
+  the symbol's tick and lot and converts to integer ticks/lots internally.
+- **Identifiers** (`order_id`, `fill_id`, `request_id`, `client_order_id`,
+  `event_id`, `next_cursor`) are strings.
+- **Offsets** are non-negative JSON integers, per symbol, contiguous, and
+  increase by one per market-data record.
+- **Timestamps** (`ts`) are RFC 3339 in UTC with microseconds, e.g.
+  `"2026-12-14T12:00:00.123456Z"`.
+- **Order entry is REST.** Fills, cancels and rejects are pushed on the private
+  WebSocket. There is no WebSocket order-entry endpoint in v1.
+- **Versioning**: the path carries `/v1`. Additive fields are allowed; breaking
+  changes require `/v2` and a new WebSocket endpoint.
+
+## 2. Authentication and limits
+
+- REST sends `Authorization: Bearer <token>`. The token resolves to a
+  `participant`; tokens carry `read` and/or `trade` scope.
+- The private WebSocket authenticates with an `auth` frame within 5 seconds of
+  connecting (Section 6). The public market-data WebSocket is unauthenticated.
+- Rate limits are per participant and per connection. REST returns `429` with
+  `Retry-After`. WebSocket returns an error and may close with `4429`.
+- Maximum subscriptions per market-data connection: 100 symbols. Maximum
+  `depth`: 100. Idle connections are closed after 60 seconds without a ping.
+
+## 3. Errors
+
+REST errors always use one envelope:
+
+```json
+{
+  "error": {
+    "code": "would_cross",
+    "message": "post-only order would cross the book",
+    "request_id": "req-001"
+  }
+}
+```
+
+`request_id` is echoed when the request carried one. `details` may be present
+on `order_not_active`.
+
+| HTTP | `code` | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_request` | malformed JSON, missing or invalid field |
+| 401 | `unauthorized` | missing or invalid token |
+| 403 | `forbidden` | token lacks the required scope |
+| 404 | `order_not_found` | no order with that id for this participant |
+| 404 | `unknown_symbol` | symbol does not exist (path endpoints) |
+| 409 | `request_id_conflict` | same `request_id` reused with a different payload |
+| 409 | `duplicate_client_order_id` | `client_order_id` already used by this participant |
+| 409 | `order_not_active` | cancel target is already filled or cancelled |
+| 422 | `unknown_symbol` | submit for a symbol that does not exist |
+| 422 | `symbol_halted` | symbol is not accepting orders |
+| 422 | `invalid_price` | price is malformed, off-tick or out of range |
+| 422 | `invalid_quantity` | quantity is malformed, off-lot or out of range |
+| 422 | `quantity_not_positive` | quantity is zero |
+| 422 | `would_cross` | post-only order would trade immediately |
+| 422 | `insufficient_liquidity` | fill-or-kill order cannot fill completely |
+| 422 | `quantity_overflow` | level total would overflow the quantity type |
+| 422 | `id_exhausted` | no order ids remain |
+| 429 | `rate_limited` | slow down; see `Retry-After` |
+| 503 | `overloaded` | this symbol's mailbox is full; retry |
+| 503 | `stale_epoch` | symbol moved to another pod; retry |
+| 504 | `timeout` | outcome unknown; retry with the same `request_id` |
+
+A rejected command changes nothing and creates no order.
+
+## 4. REST
+
+### 4.1 Symbol metadata
+
+`GET /v1/symbols` and `GET /v1/symbols/{symbol}` (scope `read`).
+
+```json
+{
+  "symbol": "BTC-USD",
+  "base": "BTC",
+  "quote": "USD",
+  "status": "trading",
+  "tick_size": "0.01",
+  "lot_size": "0.0001",
+  "min_quantity": "0.0001",
+  "max_quantity": "1000",
+  "price_min": "0.01",
+  "price_max": "1000000.00"
+}
+```
+
+`status` is `trading` or `halted`. `GET /v1/symbols` returns
+`{"symbols": [ ... ]}`.
+
+### 4.2 Submit an order
+
+`POST /v1/orders` (scope `trade`).
+
+```json
+{
+  "request_id": "req-001",
+  "client_order_id": "ord-001",
+  "symbol": "BTC-USD",
+  "side": "buy",
+  "price": "100.50",
+  "quantity": "1.5",
+  "time_in_force": "gtc"
+}
+```
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `request_id` | yes | 1–64 chars `[A-Za-z0-9_.:-]`; idempotency key |
+| `client_order_id` | yes | 1–64 chars; unique per participant, never reused |
+| `symbol` | yes | must exist and be `trading` |
+| `side` | yes | `buy` or `sell` |
+| `price` | yes | decimal string; on tick and in band |
+| `quantity` | yes | decimal string; on lot and within limits |
+| `time_in_force` | no | `gtc` (default), `post_only`, `ioc`, `fok` |
+
+Response `201 Created`:
+
+```json
+{
+  "request_id": "req-001",
+  "order": {
+    "order_id": "12",
+    "client_order_id": "ord-001",
+    "symbol": "BTC-USD",
+    "side": "buy",
+    "price": "100.50",
+    "quantity": "1.5",
+    "time_in_force": "gtc",
+    "status": "open",
+    "filled_quantity": "0",
+    "remaining_quantity": "1.5",
+    "created_at": "2026-12-14T12:00:00.123456Z",
+    "updated_at": "2026-12-14T12:00:00.123456Z"
+  },
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+`status` is the state immediately after the command is applied, so an IOC or
+FOK order that fully fills returns `filled`, and an IOC order with an unfilled
+remainder returns `cancelled` with `remaining_quantity` equal to the cancelled
+quantity. Fills are not embedded in the response; they are on the private
+WebSocket and in `GET /v1/fills`.
+
+The `201` is returned only after the command is in the WAL, fsynced, and
+applied. A `504` or a dropped connection means the outcome is unknown: retry
+with the same `request_id` and the original response is returned.
+
+### 4.3 Cancel an order
+
+`POST /v1/orders/{order_id}/cancel` (scope `trade`).
+
+```json
+{ "request_id": "req-002" }
+```
+
+Response `200 OK`:
+
+```json
+{
+  "request_id": "req-002",
+  "order": { "order_id": "12", "status": "cancelled", "...": "..." },
+  "cancelled_quantity": "1.5",
+  "ts": "2026-12-14T12:00:02.000000Z"
+}
+```
+
+Errors: `404 order_not_found`, `409 order_not_active`. An idempotent retry with
+the same `request_id` returns the original `200`, even after the order is
+terminal. A new `request_id` against a terminal order returns
+`409 order_not_active` with `details.status`.
+
+### 4.4 Query orders
+
+`GET /v1/orders/{order_id}` returns one order object.
+
+`GET /v1/orders?symbol=&status=&after=&limit=` returns:
+
+```json
+{ "orders": [ ... ], "next_cursor": "opaque-or-null" }
+```
+
+- `status`: `open` (matches `open` and `partially_filled`), `filled`,
+  `cancelled`, or omitted for all.
+- `after`: the previous `next_cursor`.
+- `limit`: default 100, maximum 1000.
+- Only the participant's own orders are visible; another participant's order
+  id returns `404`.
+
+### 4.5 Query fills
+
+`GET /v1/fills?symbol=&after=&limit=` returns:
+
+```json
+{
+  "fills": [
+    {
+      "fill_id": "fill-0000000012-0",
+      "request_id": "req-001",
+      "order_id": "12",
+      "client_order_id": "ord-001",
+      "symbol": "BTC-USD",
+      "price": "100.50",
+      "quantity": "0.5",
+      "side": "buy",
+      "role": "taker",
+      "taker_side": "buy",
+      "ts": "2026-12-14T12:00:00.123456Z"
+    }
+  ],
+  "next_cursor": "opaque-or-null"
+}
+```
+
+`side` is the participant's own side; `role` is `maker` or `taker`;
+`taker_side` is the aggressor's side. Counterparty identities are not exposed.
+
+### 4.6 Book snapshot
+
+`GET /v1/book/{symbol}?depth=20` (scope `read`).
+
+```json
+{
+  "symbol": "BTC-USD",
+  "offset": 1042,
+  "bids": [["100.50", "5.0"], ["100.49", "2.0"]],
+  "asks": [["100.51", "3.0"]],
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+`offset` is the per-symbol market-data offset the snapshot reflects. Pass it as
+`after` when subscribing on the market WebSocket to continue without a gap.
+`depth` defaults to 20 and is capped at 100; each side is truncated to it.
+
+### 4.7 Health
+
+`GET /v1/health` returns `{"status": "ok", "ts": "..."}` without
+authentication.
+
+## 5. Public market-data WebSocket
+
+`wss://api.exchange.local/v1/ws/market`. No authentication in v1.
+
+### 5.1 Client operations
+
+Subscribe to channels for a symbol:
+
+```json
+{
+  "op": "subscribe",
+  "id": "sub-1",
+  "symbol": "BTC-USD",
+  "channels": ["book", "trades"],
+  "depth": 20,
+  "after": 1042
+}
+```
+
+- `channels`: subset of `book`, `trades`.
+- `depth`: for `book` snapshots; default 20, max 100.
+- `after`: optional last offset seen. For `book`, if `after` is within
+  retention the server sends deltas from `after + 1`; otherwise it sends a
+  fresh snapshot and continues from its offset. For `trades`, if `after` is
+  within retention the server replays trades after it; otherwise it sends a
+  `gap` message and continues from the current offset.
+
+Unsubscribe:
+
+```json
+{ "op": "unsubscribe", "id": "sub-2", "symbol": "BTC-USD", "channels": ["trades"] }
+```
+
+Ping:
+
+```json
+{ "op": "ping", "id": "p-1" }
+```
+
+### 5.2 Server messages
+
+Book snapshot (sent on subscribe to `book`, or on resync):
+
+```json
+{
+  "type": "snapshot",
+  "symbol": "BTC-USD",
+  "channel": "book",
+  "offset": 1042,
+  "bids": [["100.50", "5.0"]],
+  "asks": [["100.51", "3.0"]],
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Book delta:
+
+```json
+{
+  "type": "delta",
+  "symbol": "BTC-USD",
+  "channel": "book",
+  "offset": 1043,
+  "changes": [
+    { "side": "buy", "price": "100.50", "quantity": "4.0" },
+    { "side": "sell", "price": "100.51", "quantity": "0" }
+  ],
+  "bbo": { "bid": ["100.50", "4.0"], "ask": null },
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+`quantity: "0"` removes the level. `bbo` is the top of book after the change,
+with `null` for an empty side.
+
+Trade:
+
+```json
+{
+  "type": "trade",
+  "symbol": "BTC-USD",
+  "channel": "trades",
+  "offset": 1043,
+  "price": "100.51",
+  "quantity": "0.25",
+  "taker_side": "buy",
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Gap (resume not possible for `trades`):
+
+```json
+{ "type": "gap", "symbol": "BTC-USD", "channel": "trades", "from": 1000, "to": 1043 }
+```
+
+Pong and error:
+
+```json
+{ "type": "pong", "id": "p-1" }
+{ "type": "error", "id": "sub-1", "code": "unknown_symbol", "message": "..." }
+```
+
+Guarantees:
+
+- Offsets within a symbol are contiguous and strictly increasing across
+  `snapshot`, `delta` and `trade`.
+- A `book` subscriber receives `snapshot` at offset `N`, then deltas `N+1`,
+  `N+2`, …; there is no gap.
+- A gap means the subscriber fell behind the retention window or the connection
+  was too slow; resubscribe to resync.
+- A slow consumer is disconnected with `1013` (`slow_consumer`). The client
+  resubscribes and gets a fresh snapshot.
+- Market-data messages are public: no participant or order ids.
+
+## 6. Private WebSocket
+
+`wss://api.exchange.local/v1/ws/private`. After connecting, the client must
+send within 5 seconds:
+
+```json
+{ "op": "auth", "token": "..." }
+```
+
+The server replies:
+
+```json
+{ "type": "auth_ok", "participant": "acct-7", "ts": "2026-12-14T12:00:00.000000Z" }
+```
+
+or closes with `4401` (`unauthorized`) or `4408` (auth timeout).
+
+### 6.1 Server messages
+
+All messages carry a unique `event_id` and a `ts`. Reports for one symbol are
+delivered in order; there is no ordering across symbols. The client dedupes by
+`event_id`.
+
+Accepted submit:
+
+```json
+{
+  "type": "ack",
+  "event_id": "evt-...",
+  "request_id": "req-001",
+  "order": { "order_id": "12", "status": "open", "...": "..." },
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Rejected submit or cancel:
+
+```json
+{
+  "type": "reject",
+  "event_id": "evt-...",
+  "request_id": "req-003",
+  "symbol": "BTC-USD",
+  "order_id": null,
+  "client_order_id": "ord-003",
+  "code": "would_cross",
+  "message": "post-only order would cross the book",
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Accepted cancel:
+
+```json
+{
+  "type": "cancel_ack",
+  "event_id": "evt-...",
+  "request_id": "req-002",
+  "order": { "order_id": "12", "status": "cancelled", "...": "..." },
+  "cancelled_quantity": "1.5",
+  "ts": "2026-12-14T12:00:02.000000Z"
+}
+```
+
+Fill:
+
+```json
+{
+  "type": "fill",
+  "event_id": "evt-...",
+  "fill_id": "fill-0000000012-0",
+  "request_id": "req-001",
+  "order_id": "12",
+  "client_order_id": "ord-001",
+  "symbol": "BTC-USD",
+  "price": "100.50",
+  "quantity": "0.5",
+  "side": "buy",
+  "role": "taker",
+  "taker_side": "buy",
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Order finished:
+
+```json
+{
+  "type": "done",
+  "event_id": "evt-...",
+  "order_id": "12",
+  "client_order_id": "ord-001",
+  "symbol": "BTC-USD",
+  "reason": "filled",
+  "filled_quantity": "1.5",
+  "remaining_quantity": "0",
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+`reason` is `filled` or `cancelled`. Ping/pong uses the same
+`{"op":"ping","id":...}` / `{"type":"pong","id":...}` pair as the market socket.
+
+### 6.2 Delivery and reconciliation
+
+- The private stream is **live-only**: reports are not retained for a
+  disconnected client.
+- On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`
+  and `GET /v1/fills` from the last cursor you processed; then consume the live
+  stream. Overlapping reports are expected; dedupe by `event_id` and
+  `fill_id`.
+- The stream carries `ack`, `reject` and `cancel_ack` for commands submitted
+  over REST. A REST caller that already has the HTTP response may ignore `ack`
+  and `cancel_ack`; they exist so a WebSocket-first client can observe the same
+  events, and so a retry/reconnect has a consistent view.
+- Fills may arrive before the REST response returns. Correlate by
+  `request_id` and `client_order_id`, never by arrival order.
+
+## 7. Order lifecycle and idempotency
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: accepted, rests
+    [*] --> PartiallyFilled: marketable, partially fills and rests
+    [*] --> Filled: fully fills on submit
+    [*] --> Cancelled: IOC remainder cancelled
+    Open --> PartiallyFilled: partial fill
+    PartiallyFilled --> PartiallyFilled: partial fill
+    PartiallyFilled --> Filled: remainder fills
+    Open --> Filled: fills in full
+    Open --> Cancelled: cancel
+    PartiallyFilled --> Cancelled: cancel
+    Filled --> [*]
+    Cancelled --> [*]
+```
+
+- A rejected submit creates no order and leaves no state.
+- `remaining_quantity` is the unexecuted quantity; for a `cancelled` order it is
+  the quantity that was cancelled.
+- `client_order_id` is unique per participant and never reused, including after
+  the order is terminal. Reuse returns `409 duplicate_client_order_id`.
+- `request_id` is the idempotency key for both submit and cancel:
+  - same `request_id` and same payload → the original response, including after
+    the order is terminal;
+  - same `request_id` and a different payload → `409 request_id_conflict`.
+- Gateway-level rejections (`invalid_request`, `rate_limited`, `overloaded`)
+  are not sequenced and are not stored; retry them with the same `request_id`
+  once the condition clears.
+- There are no market orders in v1. An aggressive limit order with `ioc` is the
+  market-equivalent.
+
+## 8. Versioning and out of scope
+
+- `/v1` covers the endpoints above. Additive response fields and new message
+  types are non-breaking; clients must ignore unknown fields and message types.
+- Breaking changes ship as `/v2` endpoints and new WebSocket paths; `/v1` stays
+  available for a deprecation window.
+- Out of scope for v1: WebSocket order entry, batch submit/cancel, cancel-all,
+  modify/replace, market orders, expiry and stop orders, FIX, admin endpoints,
+  private market-data feeds.
