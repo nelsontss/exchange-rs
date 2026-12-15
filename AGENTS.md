@@ -52,6 +52,8 @@ crates/               reusable library crates
 apps/                 deployable binaries (one process per app)
   engine-pod/         symbol actors with WAL around the matching engine + gRPC service
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
+tests/
+  e2e/                ignored full-stack E2E crate (gateway + pod + Kafka + S3)
 docs/                 system design and client API
 ```
 
@@ -121,10 +123,13 @@ cargo fmt --all
 cargo run -p engine-pod
 ./scripts/dev.sh up          # local Kafka + S3 + Kafka UI + pod (Docker required)
 ./scripts/dev.sh gateway     # local order-gateway REST scaffold
+./scripts/e2e.sh             # full-stack ignored E2E (Docker Kafka/S3 + real binaries)
 ```
 
 Local dev details are in [`docs/local-dev.md`](docs/local-dev.md). gRPC
 reflection is enabled for direct interaction with `grpcurl`/`grpcui`/Postman.
+The E2E workflow runs manually, on releases, and on version tags, not on every
+PR.
 
 CI runs fmt check, clippy with `-D warnings`, and the workspace tests.
 

@@ -212,6 +212,35 @@ cargo run -p engine-pod
 It uses local `file://<data_dir>/checkpoints` and does not spawn projectors or
 run Kafka fallback.
 
+## End-to-end tests
+
+`./scripts/e2e.sh` runs the ignored full-stack scenario in `tests/e2e`:
+
+```sh
+./scripts/e2e.sh
+```
+
+It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3,
+initializes topics/bucket, builds the debug `engine-pod` and `order-gateway`
+binaries, then runs one sequential scenario covering:
+
+- gateway `GET /v1/health` and REST input validation/error mapping,
+- submit, crossing fill and cancel through REST → gRPC → WAL,
+- `engine.wal.commands`, `market.events` and `private.reports` Kafka projections,
+- S3 checkpoint upload,
+- normal pod restart via checkpoint + local WAL tail,
+- node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data.
+
+The E2E pod/gateway listen on alternate ports (`50061`/`18081`) but still use
+the Compose Kafka/S3 host ports (`9092`/`4566`); stop the normal local dev stack
+first if it is running. The script resets the isolated E2E volumes and
+`.dev/e2e` state and tears them down on exit. With images and build cache warm
+the scenario runs in about 10–20 seconds; cold image pulls/builds take longer.
+
+E2E is not part of `cargo test --workspace` or normal PR CI. The
+`.github/workflows/e2e.yml` workflow runs it on manual dispatch, release
+publishing, and version tags (`v*`).
+
 ## Limits
 
 Local dev is single-node with replication factor 1, no TLS/SASL/ACLs and dev

@@ -38,6 +38,8 @@ apps/
 docs/                system design, component internals, client API, local dev
 compose.yaml         local Kafka + S3 + Kafka UI dev dependencies
 scripts/dev.sh       local dev lifecycle helper
+scripts/e2e.sh       isolated full-stack E2E runner
+tests/e2e/           ignored E2E scenarios (manual/release workflow)
 ```
 
 Only `engine-pod` is being built right now; the order gateway,
