@@ -8,10 +8,13 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+async-trait = "0.1"
 crc32fast = "1"
+crossbeam-channel = "0.5"
 exchange-domain = { path = "crates/exchange-domain" }
 exchange-proto = { path = "crates/exchange-proto" }
 matching-engine-rs = "0.1.0"
+object_store = { version = "0.14", features = ["aws"] }
 prost = "0.14"
 prost-build = "0.14"
 tempfile = "3"
@@ -20,6 +23,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
+url = "2"
 
 
 [workspace.lints.rust]

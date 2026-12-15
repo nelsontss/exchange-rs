@@ -111,18 +111,20 @@ pub(crate) fn parse_wal(bytes: &[u8]) -> Result<(Vec<WalRecord>, usize), WalErro
         let record = decode_body(&bytes[body_start..end])
             .map_err(|reason| WalError::Corrupt(format!("record at offset {offset}: {reason}")))?;
 
-        let expected = match records.last() {
-            None => 1,
-            Some(previous) => previous
+        if record.symbol_seq == 0 {
+            return Err(WalError::Corrupt("record sequence is zero".to_string()));
+        }
+        if let Some(previous) = records.last() {
+            let expected = previous
                 .symbol_seq
                 .checked_add(1)
-                .ok_or_else(|| WalError::Corrupt("symbol sequence overflow".to_string()))?,
-        };
-        if record.symbol_seq != expected {
-            return Err(WalError::Sequence {
-                expected,
-                found: record.symbol_seq,
-            });
+                .ok_or_else(|| WalError::Corrupt("symbol sequence overflow".to_string()))?;
+            if record.symbol_seq != expected {
+                return Err(WalError::Sequence {
+                    expected,
+                    found: record.symbol_seq,
+                });
+            }
         }
 
         records.push(record);

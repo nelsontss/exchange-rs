@@ -313,7 +313,11 @@ merges by `(ts, pod, symbol_seq)`.
 - **Checkpoint** per symbol at a barrier in that actor: engine state, registry,
   sequence, shipped offset. Written atomically and pushed to object storage.
 - **Recovery**: claim the symbol lease with a new epoch, load the newest
-  checkpoint, replay the local WAL tail, resume.
+  checkpoint, replay the local WAL tail, resume. First slice: per-symbol WALs
+  are segmented; at a checkpoint barrier the actor rotates the segment and
+  hands an immutable state snapshot to an in-process async Snapshotter, which
+  uploads a versioned, CRC-checked checkpoint object; the actor deletes closed
+  segments covered by a durable checkpoint.
 - **Kafka fallback**: if the local WAL is lost with the node, rebuild to the
   last shipped offset from the event stream. The gap between the last shipped
   offset and the crash is the RPO.

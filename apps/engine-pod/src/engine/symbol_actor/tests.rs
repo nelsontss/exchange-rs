@@ -1,14 +1,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use exchange_domain::{ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::SymbolHandle;
+use crate::checkpoint::CheckpointStore;
 use crate::engine::clock::SystemClock;
 use crate::engine::order::{CancelAck, CancelRequest, Order, SubmitAck};
-use crate::engine::symbol_engine::{SymbolCommands, SymbolEngine};
+use crate::engine::symbol_engine::{SymbolCheckpoint, SymbolCommands, SymbolEngine};
 use crate::wal::{LogStore, WalError, WalRecord};
 
 fn order(request_id: &str) -> Order {
@@ -38,11 +40,37 @@ impl SymbolCommands for RecordingEngine {
         self.events.lock().expect("events lock").push("apply");
         self.inner.cancel(cancel)
     }
+
+    fn checkpoint(&self) -> SymbolCheckpoint {
+        self.inner.capture_checkpoint()
+    }
+
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, WalError> {
+        Ok(Self {
+            inner: SymbolEngine::restore_checkpoint(checkpoint)?,
+            events: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+}
+
+struct NoopCheckpointStore;
+
+#[async_trait]
+impl CheckpointStore for NoopCheckpointStore {
+    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(None)
+    }
+
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+        Ok(())
+    }
 }
 
 struct RecordingStore {
     events: Arc<Mutex<Vec<&'static str>>>,
     batches: Arc<Mutex<Vec<usize>>>,
+    rotates: Arc<Mutex<Vec<u64>>>,
+    trims: Arc<Mutex<Vec<u64>>>,
     fail_sync: bool,
 }
 
@@ -64,6 +92,16 @@ impl LogStore for RecordingStore {
             Ok(())
         }
     }
+
+    fn rotate(&mut self, next_seq: u64) -> Result<(), WalError> {
+        self.rotates.lock().expect("rotates lock").push(next_seq);
+        Ok(())
+    }
+
+    fn trim(&mut self, checkpoint_seq: u64) -> Result<(), WalError> {
+        self.trims.lock().expect("trims lock").push(checkpoint_seq);
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -77,6 +115,8 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
     let store = RecordingStore {
         events: events.clone(),
         batches,
+        rotates: Arc::new(Mutex::new(Vec::new())),
+        trims: Arc::new(Mutex::new(Vec::new())),
         fail_sync: false,
     };
     let handle = SymbolHandle::spawn(
@@ -84,7 +124,10 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         4,
         engine,
         Box::new(store),
+        Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
+        u64::MAX,
+        0,
         0,
     );
 
@@ -108,6 +151,8 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
     let store = RecordingStore {
         events: events.clone(),
         batches,
+        rotates: Arc::new(Mutex::new(Vec::new())),
+        trims: Arc::new(Mutex::new(Vec::new())),
         fail_sync: true,
     };
     let handle = SymbolHandle::spawn(
@@ -115,7 +160,10 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         4,
         engine,
         Box::new(store),
+        Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
+        u64::MAX,
+        0,
         0,
     );
 
@@ -123,8 +171,10 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
     assert!(reply.await.is_err(), "failed sync must not ack");
     assert_eq!(*events.lock().expect("events lock"), vec!["append", "sync"]);
 
-    let next = handle.try_submit(order("req-2"));
-    assert!(next.is_err(), "failed symbol rejects new commands");
+    match handle.try_submit(order("req-2")) {
+        Err(_) => {}
+        Ok(reply) => assert!(reply.await.is_err(), "failed symbol does not ack"),
+    }
 }
 
 struct GatedStore {
@@ -168,7 +218,10 @@ async fn queued_commands_share_one_wal_sync_batch() {
         8,
         SymbolEngine::new(Symbol::from("BTC-USD")),
         Box::new(store),
+        Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
+        u64::MAX,
+        0,
         0,
     );
 
@@ -194,4 +247,166 @@ async fn queued_commands_share_one_wal_sync_batch() {
     }
 
     assert_eq!(*batches.lock().expect("batches lock"), vec![1, 4]);
+}
+
+struct GatedCheckpointStore {
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    stored: Mutex<Vec<Vec<u8>>>,
+}
+
+#[async_trait]
+impl CheckpointStore for GatedCheckpointStore {
+    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(None)
+    }
+
+    async fn store(&self, bytes: Vec<u8>) -> Result<(), WalError> {
+        if let Some(entered) = self.entered.lock().expect("entered lock").take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.lock().await.take() {
+            let _ = release.await;
+        }
+        self.stored.lock().expect("stored lock").push(bytes);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let rotates = Arc::new(Mutex::new(Vec::new()));
+    let trims = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let checkpoint_store = Arc::new(GatedCheckpointStore {
+        entered: Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+        stored: Mutex::new(Vec::new()),
+    });
+
+    let engine = RecordingEngine {
+        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        events: events.clone(),
+    };
+    let store = RecordingStore {
+        events: events.clone(),
+        batches,
+        rotates: rotates.clone(),
+        trims: trims.clone(),
+        fail_sync: false,
+    };
+    let handle = SymbolHandle::spawn(
+        &Symbol::from("BTC-USD"),
+        8,
+        engine,
+        Box::new(store),
+        checkpoint_store.clone() as Arc<dyn CheckpointStore>,
+        Arc::new(SystemClock),
+        1,
+        0,
+        0,
+    );
+
+    let first = handle.try_submit(order("req-1")).expect("enqueue first");
+    timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first reply")
+        .expect("first reply value")
+        .expect("first ack");
+    timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("checkpoint upload starts")
+        .expect("entered signal");
+    assert_eq!(*rotates.lock().expect("rotates lock"), vec![2]);
+    assert!(trims.lock().expect("trims lock").is_empty());
+
+    // The actor continues while the checkpoint PUT is still blocked.
+    let second = handle.try_submit(order("req-2")).expect("enqueue second");
+    timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second reply")
+        .expect("second reply value")
+        .expect("second ack");
+    assert!(trims.lock().expect("trims lock").is_empty());
+
+    release_tx.send(()).expect("release checkpoint upload");
+    let mut trimmed = false;
+    for _ in 0..200 {
+        if trims.lock().expect("trims lock").as_slice() == [1] {
+            trimmed = true;
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(trimmed, "trim happens after durable checkpoint");
+    assert_eq!(
+        checkpoint_store.stored.lock().expect("stored lock").len(),
+        1
+    );
+}
+
+struct FailingCheckpointStore;
+
+#[async_trait]
+impl CheckpointStore for FailingCheckpointStore {
+    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(None)
+    }
+
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+        Err(WalError::Storage("simulated upload failure".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let rotates = Arc::new(Mutex::new(Vec::new()));
+    let trims = Arc::new(Mutex::new(Vec::new()));
+    let engine = RecordingEngine {
+        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        events: events.clone(),
+    };
+    let store = RecordingStore {
+        events: events.clone(),
+        batches,
+        rotates,
+        trims: trims.clone(),
+        fail_sync: false,
+    };
+    let handle = SymbolHandle::spawn(
+        &Symbol::from("BTC-USD"),
+        8,
+        engine,
+        Box::new(store),
+        Arc::new(FailingCheckpointStore),
+        Arc::new(SystemClock),
+        1,
+        0,
+        0,
+    );
+
+    let first = handle.try_submit(order("req-1")).expect("enqueue first");
+    first.await.expect("reply").expect("ack");
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match handle.try_submit(order("probe")) {
+                Err(_) => break,
+                Ok(reply) => {
+                    if reply.await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("symbol stops after failed checkpoint");
+    assert!(trims.lock().expect("trims lock").is_empty());
 }

@@ -18,7 +18,9 @@ async fn start_server(data_dir: &Path) -> (SocketAddr, JoinHandle<()>) {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("valid address"))
         .expect("bind test listener");
     let addr = incoming.local_addr().expect("local address");
-    let pod = Pod::open(data_dir, vec![Symbol::from(BTC)]).expect("open pod");
+    let pod = Pod::open(data_dir, vec![Symbol::from(BTC)])
+        .await
+        .expect("open pod");
     let service = SymbolServiceServer::new(SymbolService::new(pod));
 
     let server = tokio::spawn(async move {

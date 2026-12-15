@@ -1,6 +1,6 @@
 use std::{env, net::SocketAddr};
 
-use engine_pod::{Pod, SymbolService};
+use engine_pod::{Pod, PodConfig, SymbolService};
 use exchange_domain::Symbol;
 use exchange_proto::exchange::v1::symbol_service_server::SymbolServiceServer;
 use tonic::transport::{Server, server::TcpIncoming};
@@ -13,13 +13,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let symbols =
         parse_symbols(&env::var("ENGINE_POD_SYMBOLS").unwrap_or_else(|_| "BTC-USD".to_string()));
     let data_dir = env::var("ENGINE_POD_DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let pod = match env::var("ENGINE_POD_MAILBOX_CAPACITY") {
-        Ok(value) => {
-            let capacity: usize = value.parse()?;
-            Pod::open_with_mailbox_capacity(&data_dir, symbols, capacity)?
-        }
-        Err(_) => Pod::open(&data_dir, symbols)?,
-    };
+    let mut config = PodConfig::new();
+    if let Ok(value) = env::var("ENGINE_POD_MAILBOX_CAPACITY") {
+        config = config.with_mailbox_capacity(value.parse()?);
+    }
+    if let Ok(value) = env::var("ENGINE_POD_CHECKPOINT_INTERVAL") {
+        config = config.with_checkpoint_interval(value.parse()?);
+    }
+    if let Ok(value) = env::var("ENGINE_POD_CHECKPOINT_URL") {
+        config = config.with_checkpoint_store_url(value);
+    }
+    let pod = Pod::open_with_config(&data_dir, symbols, config).await?;
 
     let incoming = TcpIncoming::bind(addr)?;
     let addr = incoming.local_addr()?;

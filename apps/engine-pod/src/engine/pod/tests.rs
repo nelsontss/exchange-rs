@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 
 use super::Pod;
+use crate::checkpoint::CheckpointStore;
 use crate::engine::symbol_engine::SymbolEngine;
 use crate::engine::{
     CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, RejectCode, SubmitAck,
@@ -22,17 +26,33 @@ impl LogStore for TestLog {
     }
 }
 
-fn test_pod(symbols: Vec<Symbol>, mailbox_capacity: usize) -> Pod {
+struct TestCheckpointStore;
+
+#[async_trait]
+impl CheckpointStore for TestCheckpointStore {
+    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(None)
+    }
+
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+        Ok(())
+    }
+}
+
+async fn test_pod(symbols: Vec<Symbol>, mailbox_capacity: usize) -> Pod {
     Pod::with_engines(
         symbols,
         mailbox_capacity,
+        u64::MAX,
         |symbol| SymbolEngine::new(symbol.clone()),
-        |_| Box::new(TestLog) as Box<dyn LogStore>,
+        |_, _| Box::new(TestLog) as Box<dyn LogStore>,
+        |_| Arc::new(TestCheckpointStore) as Arc<dyn CheckpointStore>,
     )
+    .await
 }
 
-fn pod() -> Pod {
-    test_pod(vec![Symbol::from(BTC)], super::DEFAULT_MAILBOX_CAPACITY)
+async fn pod() -> Pod {
+    test_pod(vec![Symbol::from(BTC)], super::DEFAULT_MAILBOX_CAPACITY).await
 }
 
 fn order(
@@ -70,7 +90,7 @@ fn rejected(ack: SubmitAck) -> RejectCode {
 
 #[tokio::test]
 async fn resting_order_returns_order_info() {
-    let pod = pod();
+    let pod = pod().await;
 
     let snapshot = accepted(
         pod.submit(order(
@@ -100,7 +120,7 @@ async fn resting_order_returns_order_info() {
 
 #[tokio::test]
 async fn accepted_crossing_order_returns_only_order_info() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -136,7 +156,7 @@ async fn accepted_crossing_order_returns_only_order_info() {
 
 #[tokio::test]
 async fn accepted_ioc_returns_only_order_info() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -170,7 +190,7 @@ async fn accepted_ioc_returns_only_order_info() {
 
 #[tokio::test]
 async fn engine_rejects_change_nothing() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -244,7 +264,7 @@ async fn engine_rejects_change_nothing() {
 
 #[tokio::test]
 async fn unknown_symbol_is_rejected() {
-    let pod = pod();
+    let pod = pod().await;
 
     let mut eth = order("req-1", "alice", Side::Buy, 100, 1, TimeInForce::Gtc);
     eth.symbol = Symbol::from("ETH-USD");
@@ -257,7 +277,7 @@ async fn unknown_symbol_is_rejected() {
 
 #[tokio::test]
 async fn quantity_overflow_is_rejected() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -287,7 +307,8 @@ async fn symbols_have_independent_engines() {
     let pod = test_pod(
         vec![Symbol::from(BTC), Symbol::from("ETH-USD")],
         super::DEFAULT_MAILBOX_CAPACITY,
-    );
+    )
+    .await;
 
     let btc = accepted(
         pod.submit(order(
@@ -336,7 +357,7 @@ fn cancel_rejected(ack: CancelAck) -> CancelRejectCode {
 
 #[tokio::test]
 async fn live_order_can_be_cancelled_by_its_owner() {
-    let pod = pod();
+    let pod = pod().await;
 
     let placed = accepted(
         pod.submit(order(
@@ -374,7 +395,7 @@ async fn live_order_can_be_cancelled_by_its_owner() {
 
 #[tokio::test]
 async fn cancel_removes_liquidity_from_the_book() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -403,7 +424,7 @@ async fn cancel_removes_liquidity_from_the_book() {
 
 #[tokio::test]
 async fn cancelling_a_filled_order_is_not_active() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -438,7 +459,7 @@ async fn cancelling_a_filled_order_is_not_active() {
 
 #[tokio::test]
 async fn unknown_order_cancel_is_not_found() {
-    let pod = pod();
+    let pod = pod().await;
 
     assert_eq!(
         cancel_rejected(pod.cancel(cancel_request("alice", 99)).await.unwrap()),
@@ -448,7 +469,7 @@ async fn unknown_order_cancel_is_not_found() {
 
 #[tokio::test]
 async fn another_participant_cannot_cancel_the_order() {
-    let pod = pod();
+    let pod = pod().await;
 
     accepted(
         pod.submit(order(
@@ -475,7 +496,7 @@ async fn another_participant_cannot_cancel_the_order() {
 
 #[tokio::test]
 async fn cancel_for_unknown_symbol_is_rejected() {
-    let pod = pod();
+    let pod = pod().await;
 
     let mut cancel = cancel_request("alice", 1);
     cancel.symbol = Symbol::from("ETH-USD");

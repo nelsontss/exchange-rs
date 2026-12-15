@@ -8,4 +8,4 @@ pub use order::{
     CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, OrderSnapshot, RejectCode,
     SubmitAck,
 };
-pub use pod::{DEFAULT_MAILBOX_CAPACITY, Pod};
+pub use pod::{DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAILBOX_CAPACITY, Pod, PodConfig};

@@ -5,8 +5,9 @@ A mock exchange in Rust, built on [`matching-engine-rs`](https://crates.io/crate
 Status: early. The architecture and client API are in
 [docs/system-design.md](docs/system-design.md) and [docs/api.md](docs/api.md).
 `engine-pod` implements submit/cancel behind a unary gRPC `SymbolService`
-(`SubmitOrder` / `CancelOrder`), with one actor thread, bounded mailbox and
-append-only WAL per symbol; there is no report stream or checkpoint yet.
+(`SubmitOrder` / `CancelOrder`), with one actor thread, bounded mailbox,
+segmented WAL and object-store checkpoints per symbol; there is no report
+stream yet.
 
 ## Repository layout
 
@@ -35,7 +36,11 @@ cargo run -p engine-pod
 `engine-pod` listens on `ENGINE_POD_ADDR` (default `127.0.0.1:50051`) for
 `ENGINE_POD_SYMBOLS` (comma-separated, default `BTC-USD`); each symbol's
 bounded mailbox defaults to 1024 commands (`ENGINE_POD_MAILBOX_CAPACITY`) and
-its WAL lives under `ENGINE_POD_DATA_DIR` (default `data`).
+its segmented WAL lives under `ENGINE_POD_DATA_DIR` (default `data`).
+Checkpoints are written to `ENGINE_POD_CHECKPOINT_URL` (default
+`file://<data_dir>/checkpoints`; use an S3-compatible URL such as
+`s3://bucket/prefix` with object-store environment credentials for node-loss
+durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000).
 
 ## What the engine gives us
 

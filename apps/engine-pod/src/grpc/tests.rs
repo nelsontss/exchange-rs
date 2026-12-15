@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use exchange_domain::Symbol;
 use exchange_proto::exchange::v1::{
     self, CancelOrderRequest, CancelOrderResponse, OrderInfo, SubmitOrderRequest,
@@ -14,6 +16,8 @@ use tokio::time::timeout;
 use tonic::transport::{Channel, Server, server::TcpIncoming};
 
 use super::SymbolService;
+use crate::checkpoint::CheckpointStore;
+use crate::engine::symbol_engine::SymbolCheckpoint;
 use crate::engine::symbol_engine::{SymbolCommands, SymbolEngine};
 use crate::engine::{CancelAck, CancelRequest, Order, Pod, SubmitAck};
 use crate::wal::{LogStore, WalError, WalRecord};
@@ -35,6 +39,19 @@ impl LogStore for TestLog {
 }
 
 const FAST: &str = "FAST-USD";
+
+struct TestCheckpointStore;
+
+#[async_trait]
+impl CheckpointStore for TestCheckpointStore {
+    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(None)
+    }
+
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+        Ok(())
+    }
+}
 
 /// Real symbol engine with an optional gate that blocks the actor thread on
 /// its first command until the test releases it.
@@ -77,6 +94,18 @@ impl SymbolCommands for GatedEngine {
         self.wait_if_gated();
         self.inner.cancel(cancel)
     }
+
+    fn checkpoint(&self) -> SymbolCheckpoint {
+        self.inner.capture_checkpoint()
+    }
+
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, crate::wal::WalError> {
+        Ok(Self::new(
+            SymbolEngine::restore_checkpoint(checkpoint)?,
+            None,
+            None,
+        ))
+    }
 }
 
 struct GatedPod {
@@ -85,7 +114,7 @@ struct GatedPod {
     release: oneshot::Sender<()>,
 }
 
-fn gated_pod(mailbox_capacity: usize) -> GatedPod {
+async fn gated_pod(mailbox_capacity: usize) -> GatedPod {
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let mut entered = Some(entered_tx);
@@ -94,6 +123,7 @@ fn gated_pod(mailbox_capacity: usize) -> GatedPod {
     let pod = Pod::with_engines(
         vec![Symbol::from(SLOW), Symbol::from(FAST)],
         mailbox_capacity,
+        u64::MAX,
         |symbol| {
             let inner = SymbolEngine::new(symbol.clone());
             if symbol.as_str() == SLOW {
@@ -102,8 +132,10 @@ fn gated_pod(mailbox_capacity: usize) -> GatedPod {
                 GatedEngine::new(inner, None, None)
             }
         },
-        |_| Box::new(TestLog) as Box<dyn LogStore>,
-    );
+        |_, _| Box::new(TestLog) as Box<dyn LogStore>,
+        |_| Arc::new(TestCheckpointStore) as Arc<dyn CheckpointStore>,
+    )
+    .await;
 
     GatedPod {
         pod,
@@ -156,17 +188,20 @@ fn accepted(response: SubmitOrderResponse) -> v1::OrderInfo {
     }
 }
 
-fn mock_pod(symbols: Vec<Symbol>) -> Pod {
+async fn mock_pod(symbols: Vec<Symbol>) -> Pod {
     Pod::with_engines(
         symbols,
         crate::engine::DEFAULT_MAILBOX_CAPACITY,
+        u64::MAX,
         |symbol| SymbolEngine::new(symbol.clone()),
-        |_| Box::new(TestLog) as Box<dyn LogStore>,
+        |_, _| Box::new(TestLog) as Box<dyn LogStore>,
+        |_| Arc::new(TestCheckpointStore) as Arc<dyn CheckpointStore>,
     )
+    .await
 }
 
 async fn start_mock_pod() -> (SymbolServiceClient<Channel>, JoinHandle<()>) {
-    let (addr, server) = spawn_server(mock_pod(vec![Symbol::from(BTC)])).await;
+    let (addr, server) = spawn_server(mock_pod(vec![Symbol::from(BTC)]).await).await;
     (client(addr).await, server)
 }
 
@@ -228,7 +263,7 @@ async fn slow_symbol_does_not_delay_another_symbol() {
         pod,
         entered,
         release,
-    } = gated_pod(8);
+    } = gated_pod(8).await;
     let (addr, server) = spawn_server(pod).await;
     let mut slow_client = client(addr).await;
     let mut fast_client = client(addr).await;
@@ -299,7 +334,7 @@ async fn full_mailbox_rejects_overloaded_without_blocking_other_symbols() {
         pod,
         entered,
         release,
-    } = gated_pod(1);
+    } = gated_pod(1).await;
     let (addr, server) = spawn_server(pod).await;
     let mut initial_client = client(addr).await;
     let mut fast_client = client(addr).await;

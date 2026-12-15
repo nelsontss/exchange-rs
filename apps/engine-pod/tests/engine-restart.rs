@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
-use engine_pod::{Pod, SymbolService};
+use engine_pod::{Pod, PodConfig, SymbolService};
 use exchange_domain::Symbol;
 use exchange_proto::exchange::v1::{
     self, CancelOrderRequest, CancelOrderResponse, OrderInfo, SubmitOrderRequest,
@@ -10,15 +11,25 @@ use exchange_proto::exchange::v1::{
     symbol_service_server::SymbolServiceServer,
 };
 use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 use tonic::transport::{Channel, Server, server::TcpIncoming};
 
 const BTC: &str = "BTC-USD";
 
 async fn start_server(data_dir: &Path) -> (SocketAddr, JoinHandle<()>) {
+    start_server_with_config(data_dir, PodConfig::default()).await
+}
+
+async fn start_server_with_config(
+    data_dir: &Path,
+    config: PodConfig,
+) -> (SocketAddr, JoinHandle<()>) {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("valid address"))
         .expect("bind test listener");
     let addr = incoming.local_addr().expect("local address");
-    let pod = Pod::open(data_dir, vec![Symbol::from(BTC)]).expect("open pod");
+    let pod = Pod::open_with_config(data_dir, vec![Symbol::from(BTC)], config)
+        .await
+        .expect("open pod");
     let service = SymbolServiceServer::new(SymbolService::new(pod));
 
     let server = tokio::spawn(async move {
@@ -247,6 +258,111 @@ async fn grpc_restart_restores_orders_fills_book_and_order_ids() {
     assert_eq!(
         rejected_code(insufficient),
         submit_rejection::Code::InsufficientLiquidity
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn grpc_restart_from_trimmed_checkpoint_restores_state() {
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let checkpoint_dir = tempfile::tempdir().expect("checkpoint dir");
+    let config = PodConfig::new()
+        .with_checkpoint_interval(2)
+        .with_checkpoint_store_url(format!("file://{}", checkpoint_dir.path().display()));
+
+    let (addr, server) = start_server_with_config(data_dir.path(), config.clone()).await;
+    let mut client = connect(addr).await;
+    let maker = accepted(
+        client
+            .submit_order(submit_request(
+                "req-maker",
+                "alice",
+                v1::Side::Sell,
+                100,
+                5,
+                v1::TimeInForce::Gtc,
+            ))
+            .await
+            .expect("maker rpc")
+            .into_inner(),
+    );
+    assert_eq!(maker.order_id, "1");
+    let taker = accepted(
+        client
+            .submit_order(submit_request(
+                "req-taker",
+                "bob",
+                v1::Side::Buy,
+                100,
+                3,
+                v1::TimeInForce::Gtc,
+            ))
+            .await
+            .expect("taker rpc")
+            .into_inner(),
+    );
+    assert_eq!(taker.order_id, "2");
+
+    let checkpoint_file = checkpoint_dir.path().join(BTC).join("checkpoint");
+    let wal_dir = data_dir.path().join(BTC).join("wal");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let wal_empty = std::fs::read_dir(&wal_dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if wal_empty && checkpoint_file.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("checkpoint durable and WAL trimmed");
+
+    server.abort();
+    let _ = server.await;
+
+    let (addr, server) = start_server_with_config(data_dir.path(), config).await;
+    let mut client = connect(addr).await;
+
+    assert_eq!(
+        cancel_rejected_code(
+            client
+                .cancel_order(cancel_request("bob", "2"))
+                .await
+                .expect("cancel rpc")
+                .into_inner()
+        ),
+        cancel_rejection::Code::OrderNotActive
+    );
+
+    let fill_remainder = accepted(
+        client
+            .submit_order(submit_request(
+                "req-fill",
+                "carol",
+                v1::Side::Buy,
+                100,
+                2,
+                v1::TimeInForce::Fok,
+            ))
+            .await
+            .expect("fok rpc")
+            .into_inner(),
+    );
+    assert_eq!(fill_remainder.order_id, "3");
+
+    assert_eq!(
+        cancel_rejected_code(
+            client
+                .cancel_order(cancel_request("alice", "1"))
+                .await
+                .expect("cancel rpc")
+                .into_inner()
+        ),
+        cancel_rejection::Code::OrderNotActive
     );
 
     server.abort();

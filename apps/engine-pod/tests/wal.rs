@@ -29,6 +29,17 @@ fn cancel_request(participant: &str, order_id: u64) -> CancelRequest {
     }
 }
 
+fn single_wal_segment(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let wal_dir = data_dir.join(BTC).join("wal");
+    let segments: Vec<_> = std::fs::read_dir(wal_dir)
+        .expect("wal dir")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("wal"))
+        .collect();
+    assert_eq!(segments.len(), 1, "expected one active WAL segment");
+    segments[0].clone()
+}
+
 fn accepted(ack: SubmitAck) -> OrderSnapshot {
     match ack {
         SubmitAck::Accepted { order } => order,
@@ -56,7 +67,9 @@ async fn reopen_restores_fills_order_ids_and_registry() {
     let symbols = vec![Symbol::from(BTC)];
 
     {
-        let pod = Pod::open(dir.path(), symbols.clone()).expect("open pod");
+        let pod = Pod::open(dir.path(), symbols.clone())
+            .await
+            .expect("open pod");
         let maker = accepted(
             pod.submit(order("req-maker", "alice", Side::Sell, 100, 5))
                 .await
@@ -71,7 +84,7 @@ async fn reopen_restores_fills_order_ids_and_registry() {
         assert_eq!(taker.order_id, OrderId::new(2));
     }
 
-    let pod = Pod::open(dir.path(), symbols).expect("reopen pod");
+    let pod = Pod::open(dir.path(), symbols).await.expect("reopen pod");
     // The maker was fully filled before shutdown; replay must restore that.
     assert_eq!(
         cancel_rejected(
@@ -96,7 +109,9 @@ async fn cancel_survives_reopen() {
     let symbols = vec![Symbol::from(BTC)];
 
     {
-        let pod = Pod::open(dir.path(), symbols.clone()).expect("open pod");
+        let pod = Pod::open(dir.path(), symbols.clone())
+            .await
+            .expect("open pod");
         accepted(
             pod.submit(order("req-1", "alice", Side::Sell, 100, 5))
                 .await
@@ -105,7 +120,9 @@ async fn cancel_survives_reopen() {
     }
 
     {
-        let pod = Pod::open(dir.path(), symbols.clone()).expect("reopen pod");
+        let pod = Pod::open(dir.path(), symbols.clone())
+            .await
+            .expect("reopen pod");
         let snapshot = cancelled(
             pod.cancel(cancel_request("alice", 1))
                 .await
@@ -114,7 +131,9 @@ async fn cancel_survives_reopen() {
         assert_eq!(snapshot.order_id, OrderId::new(1));
     }
 
-    let pod = Pod::open(dir.path(), symbols).expect("reopen after cancel");
+    let pod = Pod::open(dir.path(), symbols)
+        .await
+        .expect("reopen after cancel");
     assert_eq!(
         cancel_rejected(
             pod.cancel(cancel_request("alice", 1))
@@ -131,7 +150,9 @@ async fn torn_wal_tail_is_truncated_on_open() {
     let symbols = vec![Symbol::from(BTC)];
 
     {
-        let pod = Pod::open(dir.path(), symbols.clone()).expect("open pod");
+        let pod = Pod::open(dir.path(), symbols.clone())
+            .await
+            .expect("open pod");
         accepted(
             pod.submit(order("req-1", "alice", Side::Sell, 100, 5))
                 .await
@@ -139,7 +160,7 @@ async fn torn_wal_tail_is_truncated_on_open() {
         );
     }
 
-    let wal_path = dir.path().join(format!("{BTC}.wal"));
+    let wal_path = single_wal_segment(dir.path());
     let valid_len = fs::metadata(&wal_path).expect("metadata").len();
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -148,7 +169,9 @@ async fn torn_wal_tail_is_truncated_on_open() {
     file.write_all(b"torn").expect("append partial tail");
     drop(file);
 
-    let pod = Pod::open(dir.path(), symbols).expect("recover torn tail");
+    let pod = Pod::open(dir.path(), symbols)
+        .await
+        .expect("recover torn tail");
     assert_eq!(
         fs::metadata(&wal_path).expect("metadata").len(),
         valid_len,
@@ -168,7 +191,9 @@ async fn corruption_before_tail_refuses_open() {
     let symbols = vec![Symbol::from(BTC)];
 
     {
-        let pod = Pod::open(dir.path(), symbols.clone()).expect("open pod");
+        let pod = Pod::open(dir.path(), symbols.clone())
+            .await
+            .expect("open pod");
         accepted(
             pod.submit(order("req-1", "alice", Side::Sell, 100, 5))
                 .await
@@ -181,12 +206,12 @@ async fn corruption_before_tail_refuses_open() {
         );
     }
 
-    let wal_path = dir.path().join(format!("{BTC}.wal"));
+    let wal_path = single_wal_segment(dir.path());
     let mut bytes = fs::read(&wal_path).expect("read wal");
     bytes[20] ^= 0xFF;
     fs::write(&wal_path, &bytes).expect("write corrupt wal");
 
-    let result = Pod::open(dir.path(), symbols);
+    let result = Pod::open(dir.path(), symbols).await;
     assert!(
         matches!(result, Err(WalError::Corrupt(_))),
         "expected corrupt WAL startup failure"

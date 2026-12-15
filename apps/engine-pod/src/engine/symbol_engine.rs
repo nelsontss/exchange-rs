@@ -4,20 +4,46 @@ use std::collections::HashMap;
 
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use matching_engine_rs::{
-    CancelError, Engine, NewOrder, OrderId as EngineOrderId, Reject,
-    TimeInForce as EngineTimeInForce,
+    CancelError, Checkpoint as EngineCheckpoint, Engine, NewOrder, OrderId as EngineOrderId,
+    Reject, Side as EngineSide, TimeInForce as EngineTimeInForce,
 };
 
 use super::order::{
     CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, RejectCode, SubmitAck,
 };
+use crate::wal::WalError;
 
 type MatchingEngine = Engine<i64, u64>;
+
+/// Captured engine state and order registry for a symbol.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SymbolCheckpoint {
+    pub symbol: Symbol,
+    pub engine: EngineCheckpoint<i64, u64>,
+    pub orders: Vec<OrderCheckpointRecord>,
+}
+
+/// One persisted order registry entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OrderCheckpointRecord {
+    pub order_id: OrderId,
+    pub participant: ParticipantId,
+    pub request_id: RequestId,
+    pub symbol: Symbol,
+    pub side: Side,
+    pub price: i64,
+    pub quantity: u64,
+    pub time_in_force: TimeInForce,
+}
 
 /// The command surface a symbol actor drives.
 pub(crate) trait SymbolCommands: Send + 'static {
     fn submit(&mut self, order: &Order) -> SubmitAck;
     fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck;
+    fn checkpoint(&self) -> SymbolCheckpoint;
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, WalError>
+    where
+        Self: Sized;
 }
 
 /// One symbol's matching engine and order registry.
@@ -94,6 +120,94 @@ impl SymbolEngine {
     }
 }
 
+impl SymbolEngine {
+    pub(crate) fn capture_checkpoint(&self) -> SymbolCheckpoint {
+        let mut orders: Vec<_> = self
+            .orders
+            .iter()
+            .map(|(order_id, record)| OrderCheckpointRecord {
+                order_id: *order_id,
+                participant: record.participant.clone(),
+                request_id: record.request_id.clone(),
+                symbol: record.symbol.clone(),
+                side: record.side,
+                price: record.price,
+                quantity: record.quantity,
+                time_in_force: record.time_in_force,
+            })
+            .collect();
+        orders.sort_by_key(|record| record.order_id);
+        SymbolCheckpoint {
+            symbol: self.symbol.clone(),
+            engine: self.engine.checkpoint(),
+            orders,
+        }
+    }
+
+    pub(crate) fn restore_checkpoint(checkpoint: SymbolCheckpoint) -> Result<Self, WalError> {
+        let SymbolCheckpoint {
+            symbol,
+            engine: engine_checkpoint,
+            orders: order_records,
+        } = checkpoint;
+        let mut orders = HashMap::new();
+        for record in order_records {
+            let order_id = record.order_id;
+            let previous = orders.insert(
+                order_id,
+                OrderRecord {
+                    participant: record.participant,
+                    request_id: record.request_id,
+                    symbol: record.symbol,
+                    side: record.side,
+                    price: record.price,
+                    quantity: record.quantity,
+                    time_in_force: record.time_in_force,
+                },
+            );
+            if previous.is_some() {
+                return Err(WalError::Corrupt(format!(
+                    "duplicate order {order_id} in checkpoint registry"
+                )));
+            }
+        }
+
+        for level in &engine_checkpoint.levels {
+            let side = from_engine_side(level.side);
+            for order in &level.orders {
+                let order_id = OrderId::new(order.id.get());
+                let record = orders.get(&order_id).ok_or_else(|| {
+                    WalError::Corrupt(format!(
+                        "live checkpoint order {order_id} is missing from registry"
+                    ))
+                })?;
+                if record.side != side || record.price != level.price {
+                    return Err(WalError::Corrupt(format!(
+                        "checkpoint order {order_id} does not match its book level"
+                    )));
+                }
+                let total = order
+                    .filled
+                    .checked_add(order.remaining)
+                    .ok_or_else(|| WalError::Corrupt("checkpoint quantity overflow".to_string()))?;
+                if record.quantity != total {
+                    return Err(WalError::Corrupt(format!(
+                        "checkpoint order {order_id} quantity does not match registry"
+                    )));
+                }
+            }
+        }
+
+        let engine = Engine::restore(engine_checkpoint)
+            .map_err(|error| WalError::Corrupt(format!("engine checkpoint: {error}")))?;
+        Ok(Self {
+            symbol,
+            engine,
+            orders,
+        })
+    }
+}
+
 impl SymbolCommands for SymbolEngine {
     fn submit(&mut self, order: &Order) -> SubmitAck {
         SymbolEngine::submit(self, order)
@@ -102,8 +216,17 @@ impl SymbolCommands for SymbolEngine {
     fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck {
         SymbolEngine::cancel(self, cancel)
     }
+
+    fn checkpoint(&self) -> SymbolCheckpoint {
+        self.capture_checkpoint()
+    }
+
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, WalError> {
+        Self::restore_checkpoint(checkpoint)
+    }
 }
 
+#[derive(Clone)]
 struct OrderRecord {
     participant: ParticipantId,
     #[allow(dead_code)] // used when reports and idempotency land
@@ -125,6 +248,13 @@ impl OrderRecord {
             quantity: self.quantity,
             time_in_force: self.time_in_force,
         }
+    }
+}
+
+fn from_engine_side(side: EngineSide) -> Side {
+    match side {
+        EngineSide::Bid => Side::Buy,
+        EngineSide::Ask => Side::Sell,
     }
 }
 

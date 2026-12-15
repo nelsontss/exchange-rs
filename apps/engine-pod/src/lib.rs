@@ -3,13 +3,14 @@
 //! The transport-free core is [`Pod`], which routes commands to per-symbol
 //! engines and WALs. [`SymbolService`] is the gRPC adapter over it.
 
+mod checkpoint;
 mod engine;
 mod grpc;
 mod wal;
 
 pub use engine::{
-    CancelAck, CancelRejectCode, CancelRequest, CommandError, DEFAULT_MAILBOX_CAPACITY, Order,
-    OrderSnapshot, Pod, RejectCode, SubmitAck,
+    CancelAck, CancelRejectCode, CancelRequest, CommandError, DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_MAILBOX_CAPACITY, Order, OrderSnapshot, Pod, PodConfig, RejectCode, SubmitAck,
 };
 pub use grpc::SymbolService;
 pub use wal::WalError;
