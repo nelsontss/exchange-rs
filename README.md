@@ -10,6 +10,14 @@ segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
 node-loss fallback plus public `market.events` and private `private.reports`
 projection per symbol; the gateway/WS consumers are still future work.
 
+For local development with Kafka, S3-compatible checkpoints and Kafka UI, see
+[docs/local-dev.md](docs/local-dev.md):
+
+```sh
+./scripts/dev.sh up
+# interact over gRPC; reflection is enabled (grpcurl/grpcui/Postman)
+```
+
 ## Repository layout
 
 Cargo workspace with the system design's deployables as apps (binaries) and
@@ -22,7 +30,10 @@ crates/
 apps/
   engine-pod/        hosts symbol engines around the matching engine
                      (implementation reference: apps/engine-pod/README.md)
-docs/                system design, component internals, and client API
+docs/                system design, component internals, client API, local dev
+compose.yaml         local Kafka + S3 + Kafka UI dev dependencies
+dev/                 shared local engine-pod defaults
+scripts/dev.sh       local dev lifecycle/interaction helper
 ```
 
 Only `engine-pod` is being built right now; the order gateway,

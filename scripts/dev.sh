@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+ENV_FILE="$ROOT/dev/engine-pod.env"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/dev.sh <command>
+
+Commands:
+  up          Start Kafka/S3/Kafka UI, initialize topics/bucket, run engine-pod in foreground
+  deps-up     Start dependencies and initialize topics/bucket
+  pod         Run engine-pod via Cargo against local dependencies
+  topics      List Kafka topics
+  logs        Follow dependency container logs
+  down        Stop containers and keep data
+  reset       Stop containers and wipe .dev/, Kafka and S3 volumes
+
+Host engine-pod defaults:
+  ENGINE_POD_ADDR=127.0.0.1:50051
+  ENGINE_POD_DATA_DIR=.dev/engine-pod/data
+  ENGINE_POD_CHECKPOINT_URL=s3://exchange-checkpoints/engine-pod
+  ENGINE_POD_KAFKA_BROKERS=127.0.0.1:9092
+  AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566
+EOF
+}
+
+require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "error: docker is required for dependencies" >&2
+    exit 1
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "error: docker compose is required" >&2
+    exit 1
+  fi
+}
+
+load_env_defaults() {
+  while IFS='=' read -r key value; do
+    case "$key" in
+      ''|\#*) continue ;;
+    esac
+    if ! printenv "$key" >/dev/null 2>&1; then
+      export "$key=$value"
+    fi
+  done < "$ENV_FILE"
+}
+
+configure_host_pod_env() {
+  load_env_defaults
+  export ENGINE_POD_ADDR="${ENGINE_POD_ADDR:-127.0.0.1:50051}"
+  export ENGINE_POD_DATA_DIR="${ENGINE_POD_DATA_DIR:-$ROOT/.dev/engine-pod/data}"
+  export ENGINE_POD_CHECKPOINT_URL="${ENGINE_POD_CHECKPOINT_URL:-s3://exchange-checkpoints/engine-pod}"
+  export ENGINE_POD_KAFKA_BROKERS="${ENGINE_POD_KAFKA_BROKERS:-127.0.0.1:9092}"
+  export AWS_ENDPOINT_URL_S3="${AWS_ENDPOINT_URL_S3:-http://127.0.0.1:4566}"
+  export AWS_ALLOW_HTTP="${AWS_ALLOW_HTTP:-true}"
+}
+
+deps_up() {
+  require_docker
+  docker compose up -d --wait kafka s3
+  docker compose run --rm --no-deps kafka-init
+  docker compose run --rm --no-deps s3-init
+  docker compose up -d kafka-ui
+}
+
+command="${1:-}"
+if [[ -z "$command" ]]; then
+  usage
+  exit 1
+fi
+shift
+
+case "$command" in
+  up)
+    deps_up
+    configure_host_pod_env
+    echo
+    echo "Dependencies ready:"
+    echo "  Kafka:      127.0.0.1:9092"
+    echo "  S3:         http://127.0.0.1:4566"
+    echo "  Kafka UI:   http://127.0.0.1:8080"
+    echo "  gRPC:       $ENGINE_POD_ADDR"
+    echo "  State:      $ENGINE_POD_DATA_DIR"
+    echo
+    echo "Interact over gRPC (reflection enabled), e.g. with grpcurl/grpcui:"
+    echo "  grpcurl -plaintext \$ENGINE_POD_ADDR list"
+    echo "  grpcurl -plaintext -d '{\"request_id\":\"req-1\",\"participant\":\"dev\",\"symbol\":\"BTC-USD\",\"side\":\"SIDE_BUY\",\"price_ticks\":10050,\"quantity_lots\":10,\"time_in_force\":\"TIME_IN_FORCE_GTC\"}' \$ENGINE_POD_ADDR exchange.v1.SymbolService/SubmitOrder"
+    echo "See docs/local-dev.md for details."
+    echo
+    exec cargo run -p engine-pod
+    ;;
+  deps-up)
+    deps_up
+    echo "Dependencies ready: Kafka 127.0.0.1:9092, S3 http://127.0.0.1:4566, Kafka UI http://127.0.0.1:8080"
+    ;;
+  pod)
+    configure_host_pod_env
+    exec cargo run -p engine-pod
+    ;;
+  topics)
+    require_docker
+    docker compose exec kafka \
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
+    ;;
+  logs)
+    require_docker
+    docker compose logs -f --tail=100 "$@"
+    ;;
+  down)
+    require_docker
+    docker compose --profile app down
+    ;;
+  reset)
+    require_docker
+    docker compose --profile app down -v --remove-orphans
+    rm -rf "$ROOT/.dev"
+    echo "Local dev state reset (.dev/, Kafka and S3 volumes removed)."
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "error: unknown command '$command'" >&2
+    echo >&2
+    usage >&2
+    exit 1
+    ;;
+esac

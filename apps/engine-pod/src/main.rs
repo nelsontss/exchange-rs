@@ -42,10 +42,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let incoming = TcpIncoming::bind(addr)?;
     let addr = incoming.local_addr()?;
     let service = SymbolServiceServer::new(SymbolService::new(pod));
+    let reflection = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(exchange_proto::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
 
     eprintln!("engine-pod listening on {addr}");
     Server::builder()
         .add_service(service)
+        .add_service(reflection)
         .serve_with_incoming_shutdown(incoming, async {
             let _ = tokio::signal::ctrl_c().await;
         })

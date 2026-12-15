@@ -1,0 +1,179 @@
+# Local development
+
+Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store and
+Kafka UI. Interaction is direct gRPC for now; the order gateway/REST API and
+WebSocket consumers are future apps.
+
+## Prerequisites
+
+- Rust toolchain (`stable`) and Cargo.
+- Docker with Docker Compose v2+.
+
+## Stack
+
+`compose.yaml` defines:
+
+| Service | Image / build | Local endpoint | Purpose |
+| --- | --- | --- | --- |
+| `kafka` | `apache/kafka:3.9.0` (KRaft, single node) | `127.0.0.1:9092` | Kafka topics (`engine.wal.commands`, `market.events`, `private.reports`) |
+| `kafka-init` | `apache/kafka:3.9.0` | — | one-shot topic creation with `cleanup.policy=delete` |
+| `s3` | `localstack/localstack:4.4` | `http://127.0.0.1:4566` | S3-compatible checkpoint objects |
+| `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
+| `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
+| `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
+
+The pod uses the real Kafka producer/consumer client paths (`acks=all`,
+idempotent producer, topic retention/fallback) and the S3 API through
+`object_store`; only the deployments are single-node local containers.
+
+## Quickstart
+
+Start dependencies and run the pod via Cargo in one terminal:
+
+```sh
+./scripts/dev.sh up
+```
+
+In another terminal, interact with the pod over gRPC; see
+[Interacting over gRPC](#interacting-over-grpc) below.
+
+Other lifecycle commands:
+
+```sh
+./scripts/dev.sh deps-up    # Kafka, S3, Kafka UI, topics/bucket only
+./scripts/dev.sh pod        # pod via Cargo against running dependencies
+./scripts/dev.sh topics     # list Kafka topics
+./scripts/dev.sh logs       # follow dependency logs
+./scripts/dev.sh down       # stop containers, keep volumes
+./scripts/dev.sh reset      # stop containers and wipe .dev + Kafka/S3 volumes
+```
+
+## What you can inspect
+
+- **Kafka topics:** `http://127.0.0.1:8080` (Kafka UI). Records are binary
+  protobuf/WAL frames, so keys and offsets are visible but payloads are raw
+  bytes.
+- **Public market events:** `market.events`, keyed by symbol.
+- **Private reports:** `private.reports`, keyed by `participant:symbol`.
+- **WAL frames:** `engine.wal.commands`, keyed by symbol.
+- **Local WAL:** `.dev/engine-pod/data/<symbol>/wal/`.
+- **Checkpoints:** bucket `exchange-checkpoints`, prefix `engine-pod/`, in the
+  local S3 container. The host can inspect it through the S3 API at
+  `http://127.0.0.1:4566` with dev credentials `test` / `test`; the Compose S3
+  container also has `aws`/`awslocal` available.
+
+## Interacting over gRPC
+
+The pod registers gRPC server reflection, so `grpcurl`/`grpcui`/Postman work
+without passing the proto file. Examples with `grpcurl`:
+
+```sh
+grpcurl -plaintext 127.0.0.1:50051 list
+
+grpcurl -plaintext \
+  -d '{
+    "request_id": "req-001",
+    "participant": "acct-1",
+    "symbol": "BTC-USD",
+    "side": "SIDE_BUY",
+    "price_ticks": 10050,
+    "quantity_lots": 10,
+    "time_in_force": "TIME_IN_FORCE_GTC"
+  }' \
+  127.0.0.1:50051 exchange.v1.SymbolService/SubmitOrder
+
+grpcurl -plaintext \
+  -d '{
+    "request_id": "req-002",
+    "participant": "acct-1",
+    "symbol": "BTC-USD",
+    "order_id": "1"
+  }' \
+  127.0.0.1:50051 exchange.v1.SymbolService/CancelOrder
+```
+
+Wire values are internal integer ticks/lots; order ids come from accepted
+responses. Business rejections are normal RPC responses (`rejected.code`);
+malformed wire input is gRPC `INVALID_ARGUMENT`; a stopped/WAL-failed symbol is
+`UNAVAILABLE`. `grpcui -plaintext 127.0.0.1:50051` opens a browser UI.
+
+## Configuration
+
+Shared pod defaults live in [`dev/engine-pod.env`](../dev/engine-pod.env) and
+are loaded by Compose's `engine-pod` service and by `scripts/dev.sh pod`.
+Caller environment variables override them.
+
+Host-run pod defaults applied by `scripts/dev.sh`:
+
+| Variable | Value |
+| --- | --- |
+| `ENGINE_POD_ADDR` | `127.0.0.1:50051` |
+| `ENGINE_POD_SYMBOLS` | `BTC-USD,ETH-USD` |
+| `ENGINE_POD_DATA_DIR` | `<repo>/.dev/engine-pod/data` |
+| `ENGINE_POD_CHECKPOINT_URL` | `s3://exchange-checkpoints/engine-pod` |
+| `ENGINE_POD_CHECKPOINT_INTERVAL` | `100` |
+| `ENGINE_POD_KAFKA_BROKERS` | `127.0.0.1:9092` |
+| `AWS_ENDPOINT_URL_S3` | `http://127.0.0.1:4566` |
+
+Container-only overrides in Compose use service hostnames
+(`kafka:29092`, `http://s3:4566`), `0.0.0.0:50051`, and a named data volume.
+
+## Container parity mode
+
+Run the pod as a container too (multi-stage build using
+`apps/engine-pod/Dockerfile`):
+
+```sh
+docker compose --profile app up --build
+```
+
+Then interact from the host with `grpcurl`, `grpcui` or Postman against
+`127.0.0.1:50051`. Use `docker compose --profile app logs -f engine-pod` for
+pod logs. The
+container persists WAL in the `engine-pod-data` volume; checkpoints still go to
+the S3 service. `docker compose --profile app down` stops the stack; add `-v`
+(or run `./scripts/dev.sh reset`) to wipe volumes and `.dev/`.
+
+For faster iteration, keep using `./scripts/dev.sh pod` (host Cargo + cached
+target directory) while dependencies remain in Compose.
+
+## Testing recovery locally
+
+**Local restart recovery:** stop the pod (Ctrl-C or compose stop), then run
+`./scripts/dev.sh pod` (or compose up) again with the same state directory. The
+pod reloads the checkpoint from S3 and replays the local WAL tail.
+
+**Node-loss fallback:** with dependencies and at least one checkpoint present,
+stop the pod and remove only local WAL data, keeping S3 checkpoints and Kafka:
+
+```sh
+rm -rf .dev/engine-pod/data
+./scripts/dev.sh pod
+```
+
+A missing local WAL directory with Kafka configured triggers Kafka fallback
+recovery from the checkpoint + `engine.wal.commands` tail. If retention gaps,
+missing topics or broker unavailability break fallback, startup refuses that
+symbol.
+
+**Full reset:** `./scripts/dev.sh reset` removes `.dev/` and the Kafka/S3
+volumes. Removing only `.dev/` is not a full reset: Kafka topics can still be
+replayed by fallback recovery.
+
+## Local-only without Docker
+
+The pod still runs without Kafka or S3 for command-path work:
+
+```sh
+cargo run -p engine-pod
+```
+
+It uses local `file://<data_dir>/checkpoints` and does not spawn projectors or
+run Kafka fallback.
+
+## Limits
+
+Local dev is single-node with replication factor 1, no TLS/SASL/ACLs and dev
+credentials. It exercises the Kafka protocol/client path and S3 API objects,
+not production HA, retention scale or security. The compose dependencies are
+local-development tooling, not a production deployment definition.

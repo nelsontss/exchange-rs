@@ -7,7 +7,8 @@ client-facing behavior is in [../../docs/api.md](../../docs/api.md).
 
 Status: implemented command handling, WAL, checkpoints, Kafka event/report
 projection and WAL-fallback recovery; private-report routing/WS and epoch
-fencing are future work.
+fencing are future work. For the local Kafka/S3 dev stack and dev gRPC client,
+see [../../docs/local-dev.md](../../docs/local-dev.md).
 
 ## Process layout
 

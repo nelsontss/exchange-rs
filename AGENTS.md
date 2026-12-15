@@ -35,6 +35,8 @@ Read these before designing or changing behaviour:
   error codes, ordering and idempotency rules.
 - [`docs/components/`](docs/components/) — extracted component internals:
   engine pod, order gateway, control plane, market data and communication.
+- [`docs/local-dev.md`](docs/local-dev.md) — local Kafka/S3 dev stack,
+  gRPC reflection and dev client.
 - [`README.md`](README.md) — short overview and repository layout.
 
 If code and docs disagree, flag it and resolve the discrepancy rather than
@@ -111,7 +113,11 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p engine-pod
+./scripts/dev.sh up          # local Kafka + S3 + Kafka UI + pod (Docker required)
 ```
+
+Local dev details are in [`docs/local-dev.md`](docs/local-dev.md). gRPC
+reflection is enabled for direct interaction with `grpcurl`/`grpcui`/Postman.
 
 CI runs fmt check, clippy with `-D warnings`, and the workspace tests.
 
