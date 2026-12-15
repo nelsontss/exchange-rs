@@ -8,7 +8,7 @@ mod tests;
 use std::fmt;
 
 pub(crate) use file::FileSegmentLog;
-pub(crate) use record::{WalCommand, WalRecord};
+pub(crate) use record::{WalCommand, WalRecord, decode_record, encode_record};
 
 /// Why a WAL operation or recovery failed.
 #[derive(Debug)]
@@ -76,4 +76,70 @@ pub(crate) trait LogStore: Send + 'static {
     fn trim(&mut self, _checkpoint_seq: u64) -> Result<(), WalError> {
         Ok(())
     }
+}
+
+/// Reads committed WAL records in `(after_seq, up_to_seq]` without mutating segments.
+pub(crate) fn read_committed_records(
+    dir: &std::path::Path,
+    after_seq: u64,
+    up_to_seq: u64,
+) -> Result<Vec<WalRecord>, WalError> {
+    if after_seq == up_to_seq {
+        return Ok(Vec::new());
+    }
+    let mut remaining: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("wal") {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| WalError::Corrupt("invalid wal segment name".to_string()))?;
+                let first_seq: u64 = stem.parse().map_err(|_| {
+                    WalError::Corrupt(format!("invalid wal segment name {}", path.display()))
+                })?;
+                remaining.push((first_seq, path));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    remaining.sort_by_key(|(first_seq, _)| *first_seq);
+
+    let mut records = Vec::new();
+    for (_, path) in remaining {
+        let bytes = std::fs::read(path)?;
+        let (parsed, _valid_len) = record::parse_wal(&bytes)?;
+        for record in parsed {
+            if record.symbol_seq > after_seq && record.symbol_seq <= up_to_seq {
+                records.push(record);
+            }
+        }
+    }
+
+    let mut expected = after_seq
+        .checked_add(1)
+        .ok_or_else(|| WalError::Corrupt("symbol sequence overflow".to_string()))?;
+    for record in &records {
+        if record.symbol_seq != expected {
+            return Err(WalError::Sequence {
+                expected,
+                found: record.symbol_seq,
+            });
+        }
+        expected = expected
+            .checked_add(1)
+            .ok_or_else(|| WalError::Corrupt("symbol sequence overflow".to_string()))?;
+    }
+    if expected != up_to_seq.saturating_add(1) {
+        return Err(WalError::Sequence {
+            expected,
+            found: up_to_seq,
+        });
+    }
+    Ok(records)
 }

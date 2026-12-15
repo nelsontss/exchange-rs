@@ -45,6 +45,17 @@ pub(crate) fn encode_record(record: &WalRecord) -> Result<Vec<u8>, WalError> {
     Ok(frame)
 }
 
+/// Decodes exactly one WAL frame, requiring all bytes to belong to it.
+pub(crate) fn decode_record(bytes: &[u8]) -> Result<WalRecord, WalError> {
+    let (mut records, valid_len) = parse_wal(bytes)?;
+    if valid_len != bytes.len() || records.len() != 1 {
+        return Err(WalError::Corrupt(
+            "expected exactly one complete WAL frame".to_string(),
+        ));
+    }
+    Ok(records.remove(0))
+}
+
 /// Parses complete records from the start of `bytes`.
 ///
 /// Returns the valid records and the byte offset at which the valid prefix

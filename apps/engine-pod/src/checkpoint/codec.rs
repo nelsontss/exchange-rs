@@ -7,17 +7,26 @@ use matching_engine_rs::{
     OrderId as EngineOrderId, Sequence, Side as EngineSide,
 };
 
-use super::Checkpoint;
+use super::{Checkpoint, KafkaPosition};
 use crate::engine::symbol_engine::{OrderCheckpointRecord, SymbolCheckpoint};
 use crate::wal::WalError;
 
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 const HEADER_LEN: usize = 10;
 const MAX_COLLECTION: usize = 1_000_000;
 
 pub(crate) fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, WalError> {
     let mut body = Vec::new();
     put_u64(&mut body, checkpoint.last_symbol_seq);
+    match &checkpoint.kafka_position {
+        Some(position) => {
+            put_u8(&mut body, 1);
+            put_str(&mut body, &position.topic);
+            put_i32(&mut body, position.partition);
+            put_i64(&mut body, position.offset);
+        }
+        None => put_u8(&mut body, 0),
+    }
 
     let state = &checkpoint.state;
     put_str(&mut body, state.symbol.as_str());
@@ -91,6 +100,19 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
 
     let mut reader = Reader::new(body);
     let last_symbol_seq = reader.u64()?;
+    let kafka_position = match reader.u8()? {
+        0 => None,
+        1 => Some(KafkaPosition {
+            topic: reader.string()?,
+            partition: reader.i32()?,
+            offset: reader.i64()?,
+        }),
+        other => {
+            return Err(WalError::Corrupt(format!(
+                "unknown kafka position flag {other}"
+            )));
+        }
+    };
     let symbol = Symbol::new(reader.string()?);
     let engine_format_version = reader.u16()?;
     if engine_format_version != CHECKPOINT_FORMAT_VERSION {
@@ -143,6 +165,7 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
 
     Ok(Checkpoint {
         last_symbol_seq,
+        kafka_position,
         state: SymbolCheckpoint {
             symbol,
             engine: EngineCheckpoint::new(next_id, sequence, levels),
@@ -200,6 +223,14 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    fn i32(&mut self) -> Result<i32, WalError> {
+        let bytes: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| WalError::Corrupt("invalid i32".to_string()))?;
+        Ok(i32::from_le_bytes(bytes))
+    }
+
     fn i64(&mut self) -> Result<i64, WalError> {
         let bytes: [u8; 8] = self
             .take(8)?
@@ -247,6 +278,10 @@ fn put_u32(buffer: &mut Vec<u8>, value: u32) {
 }
 
 fn put_u64(buffer: &mut Vec<u8>, value: u64) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_i32(buffer: &mut Vec<u8>, value: i32) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 

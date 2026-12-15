@@ -1,6 +1,6 @@
 use std::{env, net::SocketAddr};
 
-use engine_pod::{Pod, PodConfig, SymbolService};
+use engine_pod::{KafkaConfig, Pod, PodConfig, SymbolService};
 use exchange_domain::Symbol;
 use exchange_proto::exchange::v1::symbol_service_server::SymbolServiceServer;
 use tonic::transport::{Server, server::TcpIncoming};
@@ -22,6 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Ok(value) = env::var("ENGINE_POD_CHECKPOINT_URL") {
         config = config.with_checkpoint_store_url(value);
+    }
+    if let Ok(brokers) = env::var("ENGINE_POD_KAFKA_BROKERS") {
+        let topic = env::var("ENGINE_POD_KAFKA_TOPIC")
+            .unwrap_or_else(|_| "engine.wal.commands".to_string());
+        config = config.with_kafka(KafkaConfig::new(brokers, topic));
     }
     let pod = Pod::open_with_config(&data_dir, symbols, config).await?;
 

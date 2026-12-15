@@ -6,7 +6,8 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 
 use super::{
-    Checkpoint, CheckpointStore, ObjectStoreCheckpointStore, decode_checkpoint, encode_checkpoint,
+    Checkpoint, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore, decode_checkpoint,
+    encode_checkpoint,
 };
 use crate::engine::Order;
 use crate::engine::symbol_engine::SymbolEngine;
@@ -30,6 +31,11 @@ fn sample_checkpoint() -> Checkpoint {
     engine.submit(&order("req-2", Side::Buy, 100, 3));
     Checkpoint {
         last_symbol_seq: 7,
+        kafka_position: Some(KafkaPosition {
+            topic: "engine.wal.commands".to_string(),
+            partition: 3,
+            offset: 42,
+        }),
         state: engine.capture_checkpoint(),
     }
 }

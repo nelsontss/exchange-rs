@@ -506,3 +506,337 @@ async fn cancel_for_unknown_symbol_is_rejected() {
         CancelRejectCode::UnknownSymbol
     );
 }
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use object_store::ObjectStore;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use tokio::time::{sleep, timeout};
+
+use crate::checkpoint::ObjectStoreCheckpointStore;
+use crate::kafka::test_support::{FakeKafka, fake_kafka_runtime};
+use crate::wal::FileSegmentLog;
+
+fn mock_checkpoint_object_store() -> Arc<dyn ObjectStore> {
+    Arc::new(InMemory::new())
+}
+
+async fn spawn_kafka_pod(
+    data_dir: PathBuf,
+    checkpoint_objects: Arc<dyn ObjectStore>,
+    kafka_log: Arc<FakeKafka>,
+    checkpoint_interval: u64,
+) -> Result<Pod, WalError> {
+    let data_root = data_dir.clone();
+    let kafka_runtime = fake_kafka_runtime(kafka_log, data_dir);
+    Pod::with_engines_and_kafka(
+        vec![Symbol::from(BTC)],
+        super::DEFAULT_MAILBOX_CAPACITY,
+        checkpoint_interval,
+        |symbol| SymbolEngine::new(symbol.clone()),
+        move |symbol, base_seq| {
+            let wal_dir = data_root
+                .join(super::symbol_storage_name(symbol))
+                .join("wal");
+            let wal_missing = !wal_dir.exists();
+            let (log, records) = FileSegmentLog::open(&wal_dir, base_seq)?;
+            Ok((Box::new(log) as Box<dyn LogStore>, records, wal_missing))
+        },
+        move |symbol| {
+            let key =
+                ObjectPath::from(format!("{}/checkpoint", super::symbol_storage_name(symbol)));
+            Arc::new(ObjectStoreCheckpointStore::new(
+                checkpoint_objects.clone(),
+                key,
+            )) as Arc<dyn CheckpointStore>
+        },
+        Some(kafka_runtime),
+    )
+    .await
+}
+
+async fn wait_until(mut predicate: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if predicate() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition reached before timeout");
+}
+
+fn wal_empty(data_dir: &std::path::Path) -> bool {
+    let dir = data_dir.join(BTC).join("wal");
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+#[tokio::test]
+async fn node_loss_fallback_recovers_checkpoint_plus_kafka_tail() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+
+    {
+        let pod = spawn_kafka_pod(
+            data_dir.clone(),
+            checkpoint_objects.clone(),
+            kafka.clone(),
+            2,
+        )
+        .await
+        .expect("open kafka pod");
+        accepted(
+            pod.submit(order(
+                "req-1",
+                "alice",
+                Side::Sell,
+                100,
+                5,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        accepted(
+            pod.submit(order("req-2", "bob", Side::Buy, 100, 3, TimeInForce::Gtc))
+                .await
+                .unwrap(),
+        );
+        let data_dir_wait = data_dir.clone();
+        wait_until(move || wal_empty(&data_dir_wait)).await;
+        assert_eq!(kafka.records_for(&symbol).len(), 2);
+
+        // Tail after the checkpoint: shipped to Kafka but not yet checkpointed.
+        accepted(
+            pod.submit(order(
+                "req-3",
+                "alice",
+                Side::Sell,
+                101,
+                4,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        wait_until(|| kafka.records_for(&symbol).len() == 3).await;
+    }
+
+    // Simulate node/disk loss: local data dir is gone, checkpoint object + Kafka remain.
+    fs::remove_dir_all(&data_dir).expect("remove local data dir");
+
+    let pod = spawn_kafka_pod(data_dir.clone(), checkpoint_objects, kafka, 10_000)
+        .await
+        .expect("fallback recovery");
+
+    let wal_dir = data_dir.join(BTC).join("wal");
+    assert!(
+        fs::read_dir(&wal_dir)
+            .expect("materialized wal dir")
+            .next()
+            .is_some(),
+        "fallback materializes recovered tail into local WAL"
+    );
+
+    assert_eq!(
+        cancel_rejected(pod.cancel(cancel_request("bob", 2)).await.unwrap()),
+        CancelRejectCode::OrderNotActive
+    );
+    let fill = accepted(
+        pod.submit(order(
+            "req-fill",
+            "carol",
+            Side::Buy,
+            100,
+            2,
+            TimeInForce::Fok,
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(fill.order_id, OrderId::new(4));
+    assert_eq!(
+        cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
+        CancelRejectCode::OrderNotActive
+    );
+    let cancelled = cancelled(pod.cancel(cancel_request("alice", 3)).await.unwrap());
+    assert_eq!(cancelled.order_id, OrderId::new(3));
+    let next = accepted(
+        pod.submit(order(
+            "req-next",
+            "alice",
+            Side::Sell,
+            102,
+            1,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(next.order_id, OrderId::new(5));
+}
+
+#[tokio::test]
+async fn node_loss_fallback_without_checkpoint_replays_kafka_from_start() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+
+    {
+        let pod = spawn_kafka_pod(
+            data_dir.clone(),
+            checkpoint_objects.clone(),
+            kafka.clone(),
+            u64::MAX / 2,
+        )
+        .await
+        .expect("open kafka pod");
+        accepted(
+            pod.submit(order(
+                "req-1",
+                "alice",
+                Side::Sell,
+                100,
+                5,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        accepted(
+            pod.submit(order(
+                "req-2",
+                "alice",
+                Side::Sell,
+                101,
+                1,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        wait_until(|| kafka.records_for(&symbol).len() == 2).await;
+    }
+
+    fs::remove_dir_all(&data_dir).expect("remove local data dir");
+    let pod = spawn_kafka_pod(data_dir, checkpoint_objects, kafka, u64::MAX / 2)
+        .await
+        .expect("fallback from kafka start");
+
+    let cancelled = cancelled(pod.cancel(cancel_request("alice", 1)).await.unwrap());
+    assert_eq!(cancelled.order_id, OrderId::new(1));
+    let next = accepted(
+        pod.submit(order(
+            "req-3",
+            "alice",
+            Side::Sell,
+            102,
+            1,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(next.order_id, OrderId::new(3));
+}
+
+#[tokio::test]
+async fn unshipped_tail_is_rpo_on_node_loss() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+
+    {
+        let pod = spawn_kafka_pod(
+            data_dir.clone(),
+            checkpoint_objects.clone(),
+            kafka.clone(),
+            2,
+        )
+        .await
+        .expect("open kafka pod");
+        accepted(
+            pod.submit(order(
+                "req-1",
+                "alice",
+                Side::Sell,
+                100,
+                5,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        accepted(
+            pod.submit(order(
+                "req-2",
+                "alice",
+                Side::Sell,
+                101,
+                1,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        let data_dir_wait = data_dir.clone();
+        wait_until(move || wal_empty(&data_dir_wait)).await;
+        assert_eq!(kafka.records_for(&symbol).len(), 2);
+
+        // Every subsequent publish fails: command is acked locally but never shipped.
+        kafka.fail_next(usize::MAX);
+        accepted(
+            pod.submit(order(
+                "req-3",
+                "alice",
+                Side::Sell,
+                102,
+                1,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(kafka.records_for(&symbol).len(), 2);
+    }
+
+    fs::remove_dir_all(&data_dir).expect("remove local data dir");
+    kafka.fail_next(0);
+    let pod = spawn_kafka_pod(data_dir, checkpoint_objects, kafka, 10_000)
+        .await
+        .expect("fallback to checkpoint only");
+
+    assert_eq!(
+        cancel_rejected(pod.cancel(cancel_request("alice", 3)).await.unwrap()),
+        CancelRejectCode::OrderNotFound
+    );
+    let next = accepted(
+        pod.submit(order(
+            "req-new-3",
+            "alice",
+            Side::Sell,
+            103,
+            1,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(next.order_id, OrderId::new(3));
+}

@@ -13,16 +13,19 @@ crc32fast = "1"
 crossbeam-channel = "0.5"
 exchange-domain = { path = "crates/exchange-domain" }
 exchange-proto = { path = "crates/exchange-proto" }
+futures-util = "0.3"
 matching-engine-rs = "0.1.0"
 object_store = { version = "0.14", features = ["aws"] }
 prost = "0.14"
 prost-build = "0.14"
+rdkafka = "0.40"
 tempfile = "3"
 protoc-bin-vendored = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
+
 url = "2"
 
 

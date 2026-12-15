@@ -6,8 +6,8 @@ Status: early. The architecture and client API are in
 [docs/system-design.md](docs/system-design.md) and [docs/api.md](docs/api.md).
 `engine-pod` implements submit/cancel behind a unary gRPC `SymbolService`
 (`SubmitOrder` / `CancelOrder`), with one actor thread, bounded mailbox,
-segmented WAL and object-store checkpoints per symbol; there is no report
-stream yet.
+segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
+node-loss fallback per symbol; there is no report or market-events stream yet.
 
 ## Repository layout
 
@@ -40,7 +40,17 @@ its segmented WAL lives under `ENGINE_POD_DATA_DIR` (default `data`).
 Checkpoints are written to `ENGINE_POD_CHECKPOINT_URL` (default
 `file://<data_dir>/checkpoints`; use an S3-compatible URL such as
 `s3://bucket/prefix` with object-store environment credentials for node-loss
-durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000).
+durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000,
+and only once all records through the checkpoint are Kafka-acknowledged when
+Kafka is enabled).
+
+Set `ENGINE_POD_KAFKA_BROKERS` to enable WAL shipping; `ENGINE_POD_KAFKA_TOPIC`
+defaults to `engine.wal.commands`. Records are the binary WAL frames keyed by
+symbol; Kafka records are at-least-once and deduped by `symbol_seq`. Without
+brokers configured the pod runs local-only (no Projector / Kafka fallback).
+With Kafka enabled, a missing local WAL directory on startup triggers
+node-loss fallback from the checkpoint object + Kafka tail; retention gaps or
+an unavailable broker on that path refuse startup.
 
 ## What the engine gives us
 

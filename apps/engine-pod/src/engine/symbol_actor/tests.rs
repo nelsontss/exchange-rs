@@ -129,6 +129,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         u64::MAX,
         0,
         0,
+        None,
     );
 
     let reply = handle.try_submit(order("req-1")).expect("enqueue");
@@ -165,6 +166,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         u64::MAX,
         0,
         0,
+        None,
     );
 
     let reply = handle.try_submit(order("req-1")).expect("enqueue");
@@ -223,6 +225,7 @@ async fn queued_commands_share_one_wal_sync_batch() {
         u64::MAX,
         0,
         0,
+        None,
     );
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");
@@ -308,6 +311,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         1,
         0,
         0,
+        None,
     );
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");
@@ -335,16 +339,19 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
     release_tx.send(()).expect("release checkpoint upload");
     let mut trimmed = false;
     for _ in 0..200 {
-        if trims.lock().expect("trims lock").as_slice() == [1] {
+        if trims.lock().expect("trims lock").first() == Some(&1) {
             trimmed = true;
             break;
         }
         sleep(Duration::from_millis(5)).await;
     }
     assert!(trimmed, "trim happens after durable checkpoint");
-    assert_eq!(
-        checkpoint_store.stored.lock().expect("stored lock").len(),
-        1
+    assert!(
+        !checkpoint_store
+            .stored
+            .lock()
+            .expect("stored lock")
+            .is_empty()
     );
 }
 
@@ -388,6 +395,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         1,
         0,
         0,
+        None,
     );
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");

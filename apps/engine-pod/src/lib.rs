@@ -6,6 +6,7 @@
 mod checkpoint;
 mod engine;
 mod grpc;
+mod kafka;
 mod wal;
 
 pub use engine::{
@@ -13,4 +14,5 @@ pub use engine::{
     DEFAULT_MAILBOX_CAPACITY, Order, OrderSnapshot, Pod, PodConfig, RejectCode, SubmitAck,
 };
 pub use grpc::SymbolService;
+pub use kafka::KafkaConfig;
 pub use wal::WalError;

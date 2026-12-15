@@ -58,15 +58,23 @@ are batched, appended and fsynced before apply, then acked. On checkpoint
 intervals the actor rotates the WAL segment, hands an immutable state snapshot
 to an in-process async Snapshotter, and keeps serving; the Snapshotter uploads
 a versioned/CRC checkpoint to object storage (`object_store`: S3-compatible or
-local dev URL) and the actor deletes covered WAL segments after durable
-success. Startup loads the checkpoint (if any), replays only WAL records after
-it, truncates torn tails and refuses corruption. The gRPC `SymbolService`
-adapter exposes unary `SubmitOrder`/`CancelOrder`, uses non-blocking mailbox
-`try_send`, and returns `Overloaded` when a symbol's mailbox is full. Engine
-execution events are not consumed or returned yet; fills and other state are
-expected over the websocket/report path later. There is no idempotency table,
-report stream, or Kafka fallback yet. New apps and crates should be added only
-when their first slice is actually being built.
+local dev URL) plus the acknowledged Kafka position for the checkpointed
+sequence. When Kafka is configured (`ENGINE_POD_KAFKA_BROKERS`,
+`ENGINE_POD_KAFKA_TOPIC` default `engine.wal.commands`), a per-symbol async
+Projector ships committed WAL frames keyed by symbol through a shared
+`rdkafka` producer; the actor notifies via `committed_seq` + `Notify` and never
+waits on Kafka. Checkpoints are gated on `shipped_seq >= last_seq`; only then
+does the actor delete covered WAL segments after durable upload. On node-loss
+startup (missing local symbol WAL dir) recovery loads the checkpoint and
+replays Kafka records after its stored `{topic, partition, offset}` (or from
+sequence 1 when there is no checkpoint), materializing the tail into fresh
+local WAL. Kafka outages pause checkpoints/trimming and grow WAL; matching
+continues. The gRPC `SymbolService` adapter exposes unary
+`SubmitOrder`/`CancelOrder`, uses non-blocking mailbox `try_send`, and returns
+`Overloaded` when a symbol's mailbox is full. Engine execution events /
+`market.events` projection, idempotency table, report stream, and epoch
+fencing are still future work. New apps and crates should be added only when
+their first slice is actually being built.
 
 ## Conventions
 

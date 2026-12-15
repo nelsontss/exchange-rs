@@ -316,8 +316,20 @@ merges by `(ts, pod, symbol_seq)`.
   checkpoint, replay the local WAL tail, resume. First slice: per-symbol WALs
   are segmented; at a checkpoint barrier the actor rotates the segment and
   hands an immutable state snapshot to an in-process async Snapshotter, which
-  uploads a versioned, CRC-checked checkpoint object; the actor deletes closed
-  segments covered by a durable checkpoint.
+  uploads a versioned, CRC-checked checkpoint object containing engine state,
+  order registry, `last_symbol_seq` and the Kafka position `{topic, partition,
+  offset}` of that sequence when Kafka is enabled. A per-symbol Projector
+  ships committed WAL frames through a shared pod-level `rdkafka` producer to
+  an internal command topic (`engine.wal.commands`, key = symbol, value =
+  WAL frame); this is separate from the future `market.events` projection.
+  Checkpoints/segment deletion are gated on Kafka shipping through the barrier;
+  Kafka lag pauses trimming and grows the WAL without affecting matching.
+  Kafka is at-least-once across restarts, so recovery skips duplicate
+  `symbol_seq` values and requires contiguous records. On node loss, a pod
+  with missing local WAL storage loads the checkpoint object and replays
+  Kafka records after the stored position to the committed end, then
+  materializes that tail into fresh local WAL before serving; unshipped
+  commands are the node-loss RPO.
 - **Kafka fallback**: if the local WAL is lost with the node, rebuild to the
   last shipped offset from the event stream. The gap between the last shipped
   offset and the crash is the RPO.

@@ -15,7 +15,16 @@ pub(crate) use store::{ObjectStoreCheckpointStore, object_store_from_url};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpoint {
     pub last_symbol_seq: u64,
+    pub kafka_position: Option<KafkaPosition>,
     pub state: SymbolCheckpoint,
+}
+
+/// Acknowledged Kafka position of the last WAL record covered by a checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KafkaPosition {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
 }
 
 /// Durable checkpoint blob storage, one instance per symbol key.

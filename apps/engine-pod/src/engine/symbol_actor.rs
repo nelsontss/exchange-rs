@@ -1,17 +1,19 @@
-//! Per-symbol actor thread, bounded mailbox, WAL commit loop and checkpoint
-//! handoff.
+//! Per-symbol actor thread, bounded mailbox, WAL commit loop, checkpoint
+//! handoff and optional Kafka Projector.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use exchange_domain::Symbol;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::clock::Clock;
 use super::order::{CancelAck, CancelRequest, CommandError, Order, SubmitAck};
 use super::symbol_engine::SymbolCommands;
-use crate::checkpoint::{Checkpoint, CheckpointStore, encode_checkpoint};
+use crate::checkpoint::{Checkpoint, CheckpointStore, KafkaPosition, encode_checkpoint};
+use crate::kafka::{WalPublisher, WalReader};
 use crate::wal::{LogStore, WalCommand, WalError, WalRecord};
 
 /// Maximum commands committed in one WAL fsync batch.
@@ -34,9 +36,11 @@ impl ActorCommand {
     }
 }
 
-enum ActorControl {
+pub(crate) enum ActorControl {
     CheckpointDurable(u64),
     CheckpointFailed,
+    ProjectorShipped { seq: u64, position: KafkaPosition },
+    ProjectorFailed,
 }
 
 enum ActorEvent {
@@ -44,6 +48,14 @@ enum ActorEvent {
     Control(ActorControl),
     Shutdown,
     FailStop,
+}
+
+/// Kafka runtime handles for one symbol actor's Projector.
+pub(crate) struct ProjectorSpawn {
+    pub wal_reader: Arc<dyn WalReader>,
+    pub publisher: Arc<dyn WalPublisher>,
+    pub shipped_seq: u64,
+    pub shipped_position: Option<KafkaPosition>,
 }
 
 /// Replays recovered WAL records into an engine starting after `base_seq`.
@@ -80,6 +92,8 @@ pub(crate) fn replay_records<E: SymbolCommands>(
 pub(crate) struct SymbolHandle {
     sender: Option<Sender<ActorCommand>>,
     _thread: Option<JoinHandle<()>>,
+    _snapshotter: Option<tokio::task::JoinHandle<()>>,
+    _projector: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SymbolHandle {
@@ -94,6 +108,7 @@ impl SymbolHandle {
         checkpoint_interval: u64,
         last_checkpoint_seq: u64,
         last_seq: u64,
+        projector: Option<ProjectorSpawn>,
     ) -> Self {
         assert!(mailbox_capacity > 0, "mailbox capacity must be positive");
         assert!(
@@ -103,11 +118,34 @@ impl SymbolHandle {
 
         let (jobs_tx, jobs_rx) = mpsc::channel::<Checkpoint>(1);
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
-        tokio::runtime::Handle::current().spawn(run_snapshotter(
+        let snapshotter = tokio::runtime::Handle::current().spawn(run_snapshotter(
             jobs_rx,
             checkpoint_store,
-            control_tx,
+            control_tx.clone(),
         ));
+
+        let committed_seq = Arc::new(AtomicU64::new(last_seq));
+        let notify = Arc::new(Notify::new());
+        let (projector_task, shipped_seq, shipped_position) = match projector {
+            Some(projector) => {
+                let task = crate::kafka::spawn_projector(
+                    symbol.clone(),
+                    projector.wal_reader,
+                    projector.publisher,
+                    committed_seq.clone(),
+                    notify.clone(),
+                    control_tx.clone(),
+                    projector.shipped_seq,
+                );
+                (
+                    Some(task),
+                    projector.shipped_seq,
+                    projector.shipped_position,
+                )
+            }
+            None => (None, 0, None),
+        };
+        let require_shipped = projector_task.is_some();
 
         let (sender, receiver) = crossbeam_channel::bounded(mailbox_capacity);
         let thread_name = format!("symbol-{symbol}");
@@ -124,12 +162,19 @@ impl SymbolHandle {
                     checkpoint_interval,
                     last_checkpoint_seq,
                     last_seq,
+                    committed_seq,
+                    notify,
+                    require_shipped,
+                    shipped_seq,
+                    shipped_position,
                 );
             })
             .expect("spawn symbol actor thread");
         Self {
             sender: Some(sender),
             _thread: Some(thread),
+            _snapshotter: Some(snapshotter),
+            _projector: projector_task,
         }
     }
 
@@ -165,6 +210,12 @@ impl Drop for SymbolHandle {
     fn drop(&mut self) {
         // Close the mailbox; the actor exits after draining queued commands.
         self.sender.take();
+        if let Some(task) = self._projector.take() {
+            task.abort();
+        }
+        if let Some(task) = self._snapshotter.take() {
+            task.abort();
+        }
     }
 }
 
@@ -193,6 +244,8 @@ fn apply_control(
     store: &mut Box<dyn LogStore>,
     checkpoint_in_flight: &mut bool,
     last_checkpoint_seq: &mut u64,
+    shipped_seq: &mut u64,
+    shipped_position: &mut Option<KafkaPosition>,
 ) -> bool {
     match control {
         ActorControl::CheckpointDurable(seq) => {
@@ -203,8 +256,60 @@ fn apply_control(
             *checkpoint_in_flight = false;
             true
         }
-        ActorControl::CheckpointFailed => false,
+        ActorControl::CheckpointFailed | ActorControl::ProjectorFailed => false,
+        ActorControl::ProjectorShipped { seq, position } => {
+            if seq >= *shipped_seq {
+                *shipped_seq = seq;
+                *shipped_position = Some(position);
+            }
+            true
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_trigger_checkpoint<E: SymbolCommands>(
+    engine: &E,
+    store: &mut Box<dyn LogStore>,
+    jobs: &mpsc::Sender<Checkpoint>,
+    checkpoint_in_flight: &mut bool,
+    last_checkpoint_seq: u64,
+    last_seq: u64,
+    require_shipped: bool,
+    shipped_seq: u64,
+    shipped_position: &Option<KafkaPosition>,
+    checkpoint_interval: u64,
+) -> bool {
+    if *checkpoint_in_flight {
+        return true;
+    }
+    if last_seq.saturating_sub(last_checkpoint_seq) < checkpoint_interval {
+        return true;
+    }
+    if require_shipped && shipped_seq < last_seq {
+        return true;
+    }
+
+    let Some(next_segment_seq) = last_seq.checked_add(1) else {
+        return false;
+    };
+    let checkpoint = Checkpoint {
+        last_symbol_seq: last_seq,
+        kafka_position: if require_shipped {
+            shipped_position.clone()
+        } else {
+            None
+        },
+        state: engine.checkpoint(),
+    };
+    if store.rotate(next_segment_seq).is_err() {
+        return false;
+    }
+    if jobs.try_send(checkpoint).is_err() {
+        return false;
+    }
+    *checkpoint_in_flight = true;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,6 +323,11 @@ fn run_actor<E: SymbolCommands>(
     checkpoint_interval: u64,
     mut last_checkpoint_seq: u64,
     mut last_seq: u64,
+    committed_seq: Arc<AtomicU64>,
+    notify: Arc<Notify>,
+    require_shipped: bool,
+    mut shipped_seq: u64,
+    mut shipped_position: Option<KafkaPosition>,
 ) {
     let mut checkpoint_in_flight = false;
 
@@ -228,6 +338,22 @@ fn run_actor<E: SymbolCommands>(
                 &mut store,
                 &mut checkpoint_in_flight,
                 &mut last_checkpoint_seq,
+                &mut shipped_seq,
+                &mut shipped_position,
+            ) {
+                return;
+            }
+            if !maybe_trigger_checkpoint(
+                &engine,
+                &mut store,
+                &jobs,
+                &mut checkpoint_in_flight,
+                last_checkpoint_seq,
+                last_seq,
+                require_shipped,
+                shipped_seq,
+                &shipped_position,
+                checkpoint_interval,
             ) {
                 return;
             }
@@ -253,6 +379,22 @@ fn run_actor<E: SymbolCommands>(
                     &mut store,
                     &mut checkpoint_in_flight,
                     &mut last_checkpoint_seq,
+                    &mut shipped_seq,
+                    &mut shipped_position,
+                ) {
+                    return;
+                }
+                if !maybe_trigger_checkpoint(
+                    &engine,
+                    &mut store,
+                    &jobs,
+                    &mut checkpoint_in_flight,
+                    last_checkpoint_seq,
+                    last_seq,
+                    require_shipped,
+                    shipped_seq,
+                    &shipped_position,
+                    checkpoint_interval,
                 ) {
                     return;
                 }
@@ -303,23 +445,22 @@ fn run_actor<E: SymbolCommands>(
             }
         }
 
-        if !checkpoint_in_flight
-            && last_seq.saturating_sub(last_checkpoint_seq) >= checkpoint_interval
-        {
-            let Some(next_segment_seq) = last_seq.checked_add(1) else {
-                return;
-            };
-            let checkpoint = Checkpoint {
-                last_symbol_seq: last_seq,
-                state: engine.checkpoint(),
-            };
-            if store.rotate(next_segment_seq).is_err() {
-                return;
-            }
-            if jobs.try_send(checkpoint).is_err() {
-                return;
-            }
-            checkpoint_in_flight = true;
+        committed_seq.store(last_seq, Ordering::Release);
+        notify.notify_one();
+
+        if !maybe_trigger_checkpoint(
+            &engine,
+            &mut store,
+            &jobs,
+            &mut checkpoint_in_flight,
+            last_checkpoint_seq,
+            last_seq,
+            require_shipped,
+            shipped_seq,
+            &shipped_position,
+            checkpoint_interval,
+        ) {
+            return;
         }
     }
 }

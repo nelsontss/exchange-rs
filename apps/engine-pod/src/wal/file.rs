@@ -39,10 +39,14 @@ impl FileSegmentLog {
         base_seq: u64,
     ) -> Result<(Self, Vec<WalRecord>), WalError> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
 
         let mut files = Vec::new();
-        for entry in fs::read_dir(&dir)? {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries.into_iter().flatten() {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("wal") {
@@ -185,6 +189,7 @@ impl LogStore for FileSegmentLog {
         }
 
         if self.active.is_none() {
+            fs::create_dir_all(&self.dir)?;
             let path = self.dir.join(format!("{first_seq:020}.wal"));
             let file = OpenOptions::new()
                 .create_new(true)
