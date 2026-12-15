@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use tonic::transport::{Channel, Server, server::TcpIncoming};
 
 use super::SymbolService;
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointError, CheckpointStore};
 use crate::engine::symbol_engine::SymbolCheckpoint;
 use crate::engine::symbol_engine::{SymbolCommands, SymbolEngine};
 use crate::engine::{CancelAck, CancelRequest, Order, Pod, SubmitAck};
@@ -44,11 +44,11 @@ struct TestCheckpointStore;
 
 #[async_trait]
 impl CheckpointStore for TestCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
         Ok(())
     }
 }
@@ -99,7 +99,7 @@ impl SymbolCommands for GatedEngine {
         self.inner.capture_checkpoint()
     }
 
-    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, crate::wal::WalError> {
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, CheckpointError> {
         Ok(Self::new(
             SymbolEngine::restore_checkpoint(checkpoint)?,
             None,

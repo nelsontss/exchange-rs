@@ -26,8 +26,6 @@ pub enum WalError {
     },
     /// A record body exceeds the maximum supported length.
     RecordTooLarge(usize),
-    /// Storage/backend configuration or object-store failure.
-    Storage(String),
 }
 
 impl fmt::Display for WalError {
@@ -39,7 +37,6 @@ impl fmt::Display for WalError {
                 write!(f, "wal sequence gap: expected {expected}, found {found}")
             }
             Self::RecordTooLarge(len) => write!(f, "wal record too large: {len} bytes"),
-            Self::Storage(message) => write!(f, "storage error: {message}"),
         }
     }
 }

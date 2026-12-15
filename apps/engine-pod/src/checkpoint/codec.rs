@@ -7,17 +7,18 @@ use matching_engine_rs::{
     OrderId as EngineOrderId, Sequence, Side as EngineSide,
 };
 
+use super::CheckpointError;
 use super::{Checkpoint, KafkaPosition};
 use crate::engine::symbol_engine::{OrderCheckpointRecord, SymbolCheckpoint};
-use crate::wal::WalError;
 
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 3;
 const HEADER_LEN: usize = 10;
 const MAX_COLLECTION: usize = 1_000_000;
 
-pub(crate) fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, WalError> {
+pub(crate) fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, CheckpointError> {
     let mut body = Vec::new();
     put_u64(&mut body, checkpoint.last_symbol_seq);
+    put_u64(&mut body, checkpoint.last_public_offset);
     match &checkpoint.kafka_position {
         Some(position) => {
             put_u8(&mut body, 1);
@@ -57,7 +58,7 @@ pub(crate) fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, WalE
     }
 
     let len = u32::try_from(body.len())
-        .map_err(|_| WalError::Corrupt("checkpoint too large".to_string()))?;
+        .map_err(|_| CheckpointError::Corrupt("checkpoint too large".to_string()))?;
     let mut prefix = Vec::with_capacity(6);
     prefix.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     prefix.extend_from_slice(&len.to_le_bytes());
@@ -73,20 +74,20 @@ pub(crate) fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, WalE
     Ok(frame)
 }
 
-pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
+pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, CheckpointError> {
     if bytes.len() < HEADER_LEN {
-        return Err(WalError::Corrupt("checkpoint truncated".to_string()));
+        return Err(CheckpointError::Corrupt("checkpoint truncated".to_string()));
     }
     let version = u16::from_le_bytes([bytes[0], bytes[1]]);
     if version != FORMAT_VERSION {
-        return Err(WalError::Corrupt(format!(
+        return Err(CheckpointError::Corrupt(format!(
             "unsupported checkpoint version {version}"
         )));
     }
     let len = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
     let expected_crc = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
     if bytes.len() - HEADER_LEN != len {
-        return Err(WalError::Corrupt(
+        return Err(CheckpointError::Corrupt(
             "checkpoint length does not match payload".to_string(),
         ));
     }
@@ -95,11 +96,14 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
     hasher.update(&bytes[..6]);
     hasher.update(body);
     if hasher.finalize() != expected_crc {
-        return Err(WalError::Corrupt("checkpoint crc mismatch".to_string()));
+        return Err(CheckpointError::Corrupt(
+            "checkpoint crc mismatch".to_string(),
+        ));
     }
 
     let mut reader = Reader::new(body);
     let last_symbol_seq = reader.u64()?;
+    let last_public_offset = reader.u64()?;
     let kafka_position = match reader.u8()? {
         0 => None,
         1 => Some(KafkaPosition {
@@ -108,7 +112,7 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
             offset: reader.i64()?,
         }),
         other => {
-            return Err(WalError::Corrupt(format!(
+            return Err(CheckpointError::Corrupt(format!(
                 "unknown kafka position flag {other}"
             )));
         }
@@ -116,7 +120,7 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
     let symbol = Symbol::new(reader.string()?);
     let engine_format_version = reader.u16()?;
     if engine_format_version != CHECKPOINT_FORMAT_VERSION {
-        return Err(WalError::Corrupt(format!(
+        return Err(CheckpointError::Corrupt(format!(
             "unsupported engine checkpoint version {engine_format_version}"
         )));
     }
@@ -157,7 +161,7 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
         });
     }
     if reader.remaining() != 0 {
-        return Err(WalError::Corrupt(format!(
+        return Err(CheckpointError::Corrupt(format!(
             "{} trailing checkpoint bytes",
             reader.remaining()
         )));
@@ -165,6 +169,7 @@ pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, WalError> {
 
     Ok(Checkpoint {
         last_symbol_seq,
+        last_public_offset,
         kafka_position,
         state: SymbolCheckpoint {
             symbol,
@@ -188,13 +193,13 @@ impl<'a> Reader<'a> {
         self.bytes.len() - self.position
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8], WalError> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], CheckpointError> {
         let end = self
             .position
             .checked_add(len)
-            .ok_or_else(|| WalError::Corrupt("checkpoint length overflow".to_string()))?;
+            .ok_or_else(|| CheckpointError::Corrupt("checkpoint length overflow".to_string()))?;
         if end > self.bytes.len() {
-            return Err(WalError::Corrupt(
+            return Err(CheckpointError::Corrupt(
                 "unexpected end of checkpoint body".to_string(),
             ));
         }
@@ -203,65 +208,65 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, WalError> {
+    fn u8(&mut self) -> Result<u8, CheckpointError> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, WalError> {
+    fn u16(&mut self) -> Result<u16, CheckpointError> {
         let bytes: [u8; 2] = self
             .take(2)?
             .try_into()
-            .map_err(|_| WalError::Corrupt("invalid u16".to_string()))?;
+            .map_err(|_| CheckpointError::Corrupt("invalid u16".to_string()))?;
         Ok(u16::from_le_bytes(bytes))
     }
 
-    fn u64(&mut self) -> Result<u64, WalError> {
+    fn u64(&mut self) -> Result<u64, CheckpointError> {
         let bytes: [u8; 8] = self
             .take(8)?
             .try_into()
-            .map_err(|_| WalError::Corrupt("invalid u64".to_string()))?;
+            .map_err(|_| CheckpointError::Corrupt("invalid u64".to_string()))?;
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn i32(&mut self) -> Result<i32, WalError> {
+    fn i32(&mut self) -> Result<i32, CheckpointError> {
         let bytes: [u8; 4] = self
             .take(4)?
             .try_into()
-            .map_err(|_| WalError::Corrupt("invalid i32".to_string()))?;
+            .map_err(|_| CheckpointError::Corrupt("invalid i32".to_string()))?;
         Ok(i32::from_le_bytes(bytes))
     }
 
-    fn i64(&mut self) -> Result<i64, WalError> {
+    fn i64(&mut self) -> Result<i64, CheckpointError> {
         let bytes: [u8; 8] = self
             .take(8)?
             .try_into()
-            .map_err(|_| WalError::Corrupt("invalid i64".to_string()))?;
+            .map_err(|_| CheckpointError::Corrupt("invalid i64".to_string()))?;
         Ok(i64::from_le_bytes(bytes))
     }
 
-    fn count(&mut self) -> Result<usize, WalError> {
+    fn count(&mut self) -> Result<usize, CheckpointError> {
         let value = u32::from_le_bytes(
             self.take(4)?
                 .try_into()
-                .map_err(|_| WalError::Corrupt("invalid count".to_string()))?,
+                .map_err(|_| CheckpointError::Corrupt("invalid count".to_string()))?,
         ) as usize;
         if value > MAX_COLLECTION {
-            return Err(WalError::Corrupt(
+            return Err(CheckpointError::Corrupt(
                 "checkpoint collection too large".to_string(),
             ));
         }
         Ok(value)
     }
 
-    fn string(&mut self) -> Result<String, WalError> {
+    fn string(&mut self) -> Result<String, CheckpointError> {
         let len = u32::from_le_bytes(
             self.take(4)?
                 .try_into()
-                .map_err(|_| WalError::Corrupt("invalid string length".to_string()))?,
+                .map_err(|_| CheckpointError::Corrupt("invalid string length".to_string()))?,
         ) as usize;
         let bytes = self.take(len)?;
         String::from_utf8(bytes.to_vec())
-            .map_err(|_| WalError::Corrupt("checkpoint string is not utf-8".to_string()))
+            .map_err(|_| CheckpointError::Corrupt("checkpoint string is not utf-8".to_string()))
     }
 }
 
@@ -297,9 +302,9 @@ fn put_str(buffer: &mut Vec<u8>, value: &str) {
     buffer.extend_from_slice(value.as_bytes());
 }
 
-fn put_count(buffer: &mut Vec<u8>, count: usize) -> Result<(), WalError> {
-    let count =
-        u32::try_from(count).map_err(|_| WalError::Corrupt("checkpoint too large".to_string()))?;
+fn put_count(buffer: &mut Vec<u8>, count: usize) -> Result<(), CheckpointError> {
+    let count = u32::try_from(count)
+        .map_err(|_| CheckpointError::Corrupt("checkpoint too large".to_string()))?;
     put_u32(buffer, count);
     Ok(())
 }
@@ -311,11 +316,13 @@ fn side_code(side: Side) -> u8 {
     }
 }
 
-fn decode_side(code: u8) -> Result<Side, WalError> {
+fn decode_side(code: u8) -> Result<Side, CheckpointError> {
     match code {
         1 => Ok(Side::Buy),
         2 => Ok(Side::Sell),
-        other => Err(WalError::Corrupt(format!("unknown side code {other}"))),
+        other => Err(CheckpointError::Corrupt(format!(
+            "unknown side code {other}"
+        ))),
     }
 }
 
@@ -326,11 +333,11 @@ fn engine_side_code(side: EngineSide) -> u8 {
     }
 }
 
-fn decode_engine_side(code: u8) -> Result<EngineSide, WalError> {
+fn decode_engine_side(code: u8) -> Result<EngineSide, CheckpointError> {
     match code {
         1 => Ok(EngineSide::Bid),
         2 => Ok(EngineSide::Ask),
-        other => Err(WalError::Corrupt(format!(
+        other => Err(CheckpointError::Corrupt(format!(
             "unknown engine side code {other}"
         ))),
     }
@@ -345,13 +352,13 @@ fn time_in_force_code(time_in_force: TimeInForce) -> u8 {
     }
 }
 
-fn decode_time_in_force(code: u8) -> Result<TimeInForce, WalError> {
+fn decode_time_in_force(code: u8) -> Result<TimeInForce, CheckpointError> {
     match code {
         1 => Ok(TimeInForce::Gtc),
         2 => Ok(TimeInForce::PostOnly),
         3 => Ok(TimeInForce::Ioc),
         4 => Ok(TimeInForce::Fok),
-        other => Err(WalError::Corrupt(format!(
+        other => Err(CheckpointError::Corrupt(format!(
             "unknown time_in_force code {other}"
         ))),
     }

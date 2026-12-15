@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use engine_pod::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, PodConfig, SubmitAck,
-    WalError,
+    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, PodConfig, PodError,
+    SubmitAck,
 };
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use tokio::time::{sleep, timeout};
@@ -275,7 +275,7 @@ async fn corrupt_checkpoint_refuses_startup() {
     )
     .await;
     assert!(
-        matches!(result, Err(WalError::Corrupt(_))),
+        matches!(result, Err(PodError::Checkpoint(_))),
         "corrupt checkpoint must refuse startup"
     );
 }

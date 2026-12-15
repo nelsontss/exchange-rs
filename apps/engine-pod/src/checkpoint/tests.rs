@@ -5,13 +5,13 @@ use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 
+use super::CheckpointError;
 use super::{
     Checkpoint, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore, decode_checkpoint,
     encode_checkpoint,
 };
 use crate::engine::Order;
 use crate::engine::symbol_engine::SymbolEngine;
-use crate::wal::WalError;
 
 fn order(request_id: &str, side: Side, price: i64, quantity: u64) -> Order {
     Order {
@@ -31,6 +31,7 @@ fn sample_checkpoint() -> Checkpoint {
     engine.submit(&order("req-2", Side::Buy, 100, 3));
     Checkpoint {
         last_symbol_seq: 7,
+        last_public_offset: 11,
         kafka_position: Some(KafkaPosition {
             topic: "engine.wal.commands".to_string(),
             partition: 3,
@@ -60,19 +61,19 @@ fn checkpoint_corruption_is_refused() {
     *bad_crc.last_mut().expect("nonempty") ^= 0xFF;
     assert!(matches!(
         decode_checkpoint(&bad_crc),
-        Err(WalError::Corrupt(_))
+        Err(CheckpointError::Corrupt(_))
     ));
 
     let mut bad_version = bytes.clone();
     bad_version[0] = 99;
     assert!(matches!(
         decode_checkpoint(&bad_version),
-        Err(WalError::Corrupt(_))
+        Err(CheckpointError::Corrupt(_))
     ));
 
     assert!(matches!(
         decode_checkpoint(&bytes[..bytes.len() - 1]),
-        Err(WalError::Corrupt(_))
+        Err(CheckpointError::Corrupt(_))
     ));
 }
 

@@ -10,13 +10,15 @@ use super::clock::{Clock, SystemClock};
 use super::order::{
     CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, RejectCode, SubmitAck,
 };
-use super::symbol_actor::{ProjectorSpawn, SymbolHandle, replay_records};
+use super::symbol_actor::{SymbolHandle, WalProjectorSpawn, replay_records};
 use super::symbol_engine::{SymbolCommands, SymbolEngine};
+use std::fmt;
+
 use crate::checkpoint::{
-    Checkpoint, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore, decode_checkpoint,
-    object_store_from_url,
+    Checkpoint, CheckpointError, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore,
+    decode_checkpoint, object_store_from_url,
 };
-use crate::kafka::{KafkaConfig, KafkaRuntime};
+use crate::kafka::{EventProjectorSpawn, KafkaConfig, KafkaError, KafkaRuntime};
 use crate::wal::{FileSegmentLog, LogStore, WalError, WalRecord};
 
 /// Default number of commands a symbol actor may have queued.
@@ -24,6 +26,57 @@ pub const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
 
 /// Default number of commands between checkpoints.
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 10_000;
+
+/// Error opening or recovering a durable pod.
+#[derive(Debug)]
+pub enum PodError {
+    /// Local WAL failure.
+    Wal(WalError),
+    /// Checkpoint decoding/restore/storage failure.
+    Checkpoint(String),
+    /// Kafka client/broker/fallback failure.
+    Kafka(String),
+    /// Invalid pod configuration.
+    Config(String),
+}
+
+impl fmt::Display for PodError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wal(error) => write!(formatter, "wal error: {error}"),
+            Self::Checkpoint(message) => write!(formatter, "checkpoint error: {message}"),
+            Self::Kafka(message) => write!(formatter, "kafka error: {message}"),
+            Self::Config(message) => write!(formatter, "pod config: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for PodError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wal(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<WalError> for PodError {
+    fn from(error: WalError) -> Self {
+        Self::Wal(error)
+    }
+}
+
+impl From<CheckpointError> for PodError {
+    fn from(error: CheckpointError) -> Self {
+        Self::Checkpoint(error.to_string())
+    }
+}
+
+impl From<KafkaError> for PodError {
+    fn from(error: KafkaError) -> Self {
+        Self::Kafka(error.to_string())
+    }
+}
 
 /// Configuration for opening a durable pod.
 #[derive(Clone, Debug)]
@@ -89,7 +142,7 @@ pub struct Pod {
 impl Pod {
     /// Opens a durable pod with default config. Checkpoints default to
     /// `file://<data_dir>/checkpoints`.
-    pub async fn open(data_dir: impl AsRef<Path>, symbols: Vec<Symbol>) -> Result<Self, WalError> {
+    pub async fn open(data_dir: impl AsRef<Path>, symbols: Vec<Symbol>) -> Result<Self, PodError> {
         Self::open_with_config(data_dir, symbols, PodConfig::default()).await
     }
 
@@ -98,14 +151,14 @@ impl Pod {
         data_dir: impl AsRef<Path>,
         symbols: Vec<Symbol>,
         config: PodConfig,
-    ) -> Result<Self, WalError> {
+    ) -> Result<Self, PodError> {
         if config.mailbox_capacity == 0 {
-            return Err(WalError::Storage(
+            return Err(PodError::Config(
                 "mailbox capacity must be positive".to_string(),
             ));
         }
         if config.checkpoint_interval == 0 {
-            return Err(WalError::Storage(
+            return Err(PodError::Config(
                 "checkpoint interval must be positive".to_string(),
             ));
         }
@@ -139,10 +192,10 @@ impl Pod {
                     .clone()
                     .join(symbol_storage_name(symbol))
                     .join("checkpoint");
-                Ok(Arc::new(ObjectStoreCheckpointStore::new(
+                Arc::new(ObjectStoreCheckpointStore::new(
                     checkpoint_store.clone(),
                     key,
-                )) as Arc<dyn CheckpointStore>)
+                )) as Arc<dyn CheckpointStore>
             },
             Arc::new(SystemClock),
             kafka,
@@ -187,9 +240,9 @@ impl Pod {
         checkpoint_interval: u64,
         engine_factory: F,
         log_factory: G,
-        mut checkpoint_factory: H,
+        checkpoint_factory: H,
         kafka: Option<KafkaRuntime>,
-    ) -> Result<Self, WalError>
+    ) -> Result<Self, PodError>
     where
         E: SymbolCommands,
         F: FnMut(&Symbol) -> E,
@@ -202,7 +255,7 @@ impl Pod {
             checkpoint_interval,
             engine_factory,
             log_factory,
-            |symbol| Ok(checkpoint_factory(symbol)),
+            checkpoint_factory,
             Arc::new(SystemClock),
             kafka,
         )
@@ -219,12 +272,12 @@ impl Pod {
         mut checkpoint_factory: H,
         clock: Arc<dyn Clock>,
         kafka: Option<KafkaRuntime>,
-    ) -> Result<Self, WalError>
+    ) -> Result<Self, PodError>
     where
         E: SymbolCommands,
         F: FnMut(&Symbol) -> E,
         G: FnMut(&Symbol, u64) -> Result<(Box<dyn LogStore>, Vec<WalRecord>, bool), WalError>,
-        H: FnMut(&Symbol) -> Result<Arc<dyn CheckpointStore>, WalError>,
+        H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
     {
         let mut handles = BTreeMap::new();
         for symbol in symbols {
@@ -246,7 +299,8 @@ impl Pod {
                 checkpoint_interval,
                 startup.base_seq,
                 startup.last_seq,
-                startup.projector,
+                startup.wal_projector,
+                startup.event_projector,
             );
             let previous = handles.insert(symbol.clone(), handle);
             assert!(previous.is_none(), "duplicate symbol config: {symbol}");
@@ -321,7 +375,8 @@ struct SymbolStartup<E> {
     checkpoint_store: Arc<dyn CheckpointStore>,
     base_seq: u64,
     last_seq: u64,
-    projector: Option<ProjectorSpawn>,
+    wal_projector: Option<WalProjectorSpawn>,
+    event_projector: Option<EventProjectorSpawn>,
 }
 
 async fn start_symbol<E, F, G, H>(
@@ -330,18 +385,24 @@ async fn start_symbol<E, F, G, H>(
     log_factory: &mut G,
     checkpoint_factory: &mut H,
     kafka: Option<&KafkaRuntime>,
-) -> Result<SymbolStartup<E>, WalError>
+) -> Result<SymbolStartup<E>, PodError>
 where
     E: SymbolCommands,
     F: FnMut(&Symbol) -> E,
     G: FnMut(&Symbol, u64) -> Result<(Box<dyn LogStore>, Vec<WalRecord>, bool), WalError>,
-    H: FnMut(&Symbol) -> Result<Arc<dyn CheckpointStore>, WalError>,
+    H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
 {
-    let checkpoint_store = checkpoint_factory(symbol)?;
+    let checkpoint_store = checkpoint_factory(symbol);
     let checkpoint = match checkpoint_store.load().await? {
         Some(bytes) => Some(decode_checkpoint(&bytes)?),
         None => None,
     };
+    let checkpoint_state = checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.clone());
+    let checkpoint_public_offset = checkpoint
+        .as_ref()
+        .map_or(0, |checkpoint| checkpoint.last_public_offset);
     let (base_seq, checkpoint_position, mut engine) =
         restore_engine(symbol, checkpoint, engine_factory)?;
     let (mut store, local_records, wal_missing) = log_factory(symbol, base_seq)?;
@@ -367,19 +428,36 @@ where
         (last, base_seq, checkpoint_position.clone())
     };
 
-    let projector = kafka.map(|runtime| ProjectorSpawn {
+    let wal_projector = kafka.map(|runtime| WalProjectorSpawn {
         wal_reader: (runtime.wal_reader_factory)(symbol),
         publisher: runtime.publisher.clone(),
         shipped_seq,
         shipped_position: shipped_position.clone(),
     });
+    let event_projector = match kafka {
+        Some(runtime) => {
+            let shadow = match checkpoint_state {
+                Some(state) => SymbolEngine::restore_checkpoint(state)?,
+                None => SymbolEngine::new(symbol.clone()),
+            };
+            Some(EventProjectorSpawn {
+                shadow,
+                wal_reader: (runtime.wal_reader_factory)(symbol),
+                publisher: runtime.event_publisher.clone(),
+                processed_seq: base_seq,
+                public_offset: checkpoint_public_offset,
+            })
+        }
+        None => None,
+    };
     Ok(SymbolStartup {
         engine,
         store,
         checkpoint_store,
         base_seq,
         last_seq,
-        projector,
+        wal_projector,
+        event_projector,
     })
 }
 
@@ -387,7 +465,7 @@ fn restore_engine<E, F>(
     symbol: &Symbol,
     checkpoint: Option<Checkpoint>,
     engine_factory: &mut F,
-) -> Result<(u64, Option<KafkaPosition>, E), WalError>
+) -> Result<(u64, Option<KafkaPosition>, E), PodError>
 where
     E: SymbolCommands,
     F: FnMut(&Symbol) -> E,
@@ -395,10 +473,11 @@ where
     match checkpoint {
         Some(checkpoint) => {
             if checkpoint.state.symbol != *symbol {
-                return Err(WalError::Corrupt(format!(
+                return Err(CheckpointError::Corrupt(format!(
                     "checkpoint symbol {} does not match {}",
                     checkpoint.state.symbol, symbol
-                )));
+                ))
+                .into());
             }
             let base_seq = checkpoint.last_symbol_seq;
             let position = checkpoint.kafka_position;
@@ -416,7 +495,7 @@ async fn recover_from_kafka<E: SymbolCommands>(
     base_seq: u64,
     engine: &mut E,
     store: &mut Box<dyn LogStore>,
-) -> Result<(u64, Option<KafkaPosition>), WalError> {
+) -> Result<(u64, Option<KafkaPosition>), PodError> {
     let recovered = runtime
         .source
         .read_symbol(symbol, checkpoint_position, base_seq)
@@ -425,7 +504,7 @@ async fn recover_from_kafka<E: SymbolCommands>(
         return Ok((base_seq, None));
     }
     let position = recovered.last_position.ok_or_else(|| {
-        WalError::Storage("kafka recovery did not return the last record position".to_string())
+        PodError::Kafka("kafka recovery did not return the last record position".to_string())
     })?;
     let last_seq = replay_records(engine, &recovered.records, base_seq)?;
     store.append(&recovered.records)?;

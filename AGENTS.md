@@ -69,12 +69,22 @@ startup (missing local symbol WAL dir) recovery loads the checkpoint and
 replays Kafka records after its stored `{topic, partition, offset}` (or from
 sequence 1 when there is no checkpoint), materializing the tail into fresh
 local WAL. Kafka outages pause checkpoints/trimming and grow WAL; matching
-continues. The gRPC `SymbolService` adapter exposes unary
-`SubmitOrder`/`CancelOrder`, uses non-blocking mailbox `try_send`, and returns
-`Overloaded` when a symbol's mailbox is full. Engine execution events /
-`market.events` projection, idempotency table, report stream, and epoch
-fencing are still future work. New apps and crates should be added only when
-their first slice is actually being built.
+continues. An in-process shadow `SymbolEngine` Event Projector per symbol replays committed
+WAL commands via `matching-engine-rs` 0.2 synchronous event collection
+(`submit_with_events`/`cancel_with_events`) and projects public-safe engine
+events (Trade/LevelChanged/BboChanged, contiguous public offset) to
+`market.events` and per-participant private reports
+(Ack/Reject/CancelAck/Fill/Done, deterministic event ids) to `private.reports`; checkpoints require both WAL and event projectors to be
+acknowledged through the barrier. The Event Projector keeps one pending batch
+and retries Kafka failures without re-applying the shadow state; fatal
+projection errors are logged via `tracing` and stop checkpoints/trimming but do
+not stop matching. Operational/projection errors are never written to the WAL;
+WAL records contain business commands only. The gRPC
+`SymbolService` adapter exposes unary `SubmitOrder`/`CancelOrder`, uses
+non-blocking mailbox `try_send`, and returns `Overloaded` when a symbol's
+mailbox is full. Idempotency table, presence-based private report routing/WS
+gateway, and epoch fencing are still future work. New apps and crates should be
+added only when their first slice is actually being built.
 
 ## Conventions
 

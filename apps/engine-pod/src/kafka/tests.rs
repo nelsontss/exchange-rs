@@ -7,14 +7,15 @@ use tokio::time::{sleep, timeout};
 
 use super::test_support::FakeKafka;
 use super::{
-    FileWalReader, KafkaConfig, KafkaWalSource, RdKafkaWalPublisher, RdKafkaWalSource, WalPublisher,
+    FileWalReader, KafkaConfig, KafkaError, KafkaWalSource, RdKafkaWalPublisher, RdKafkaWalSource,
+    WalPublisher,
 };
-use crate::checkpoint::{CheckpointStore, decode_checkpoint};
+use crate::checkpoint::{CheckpointError, CheckpointStore, decode_checkpoint};
 use crate::engine::clock::SystemClock;
-use crate::engine::symbol_actor::{ProjectorSpawn, SymbolHandle};
+use crate::engine::symbol_actor::{SymbolHandle, WalProjectorSpawn};
 use crate::engine::symbol_engine::SymbolEngine;
 use crate::engine::{CancelAck, CancelRejectCode, CancelRequest, Order, Pod, PodConfig, SubmitAck};
-use crate::wal::{FileSegmentLog, WalCommand, WalError, WalRecord};
+use crate::wal::{FileSegmentLog, WalCommand, WalRecord};
 
 fn order(request_id: &str, side: Side, price: i64, quantity: u64) -> Order {
     Order {
@@ -81,10 +82,7 @@ async fn fake_kafka_reports_retention_gap() {
         .read_symbol(&symbol, Some(&published.position), 2)
         .await
         .expect_err("retention gap must fail");
-    assert!(
-        matches!(error, crate::wal::WalError::Storage(_)),
-        "got {error:?}"
-    );
+    assert!(matches!(error, KafkaError::Backend(_)), "got {error:?}");
 }
 
 #[tokio::test]
@@ -141,11 +139,11 @@ struct NoopCheckpointStore;
 
 #[async_trait]
 impl CheckpointStore for NoopCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
         Ok(())
     }
 }
@@ -173,12 +171,13 @@ async fn blocked_publish_does_not_block_actor_and_ships_in_sequence() {
         u64::MAX,
         0,
         0,
-        Some(ProjectorSpawn {
+        Some(WalProjectorSpawn {
             wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
             publisher: log.clone(),
             shipped_seq: 0,
             shipped_position: None,
         }),
+        None,
     );
 
     let first = handle
@@ -247,12 +246,13 @@ async fn projector_retries_failed_publish_from_same_sequence() {
         u64::MAX,
         0,
         0,
-        Some(ProjectorSpawn {
+        Some(WalProjectorSpawn {
             wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
             publisher: log.clone(),
             shipped_seq: 0,
             shipped_position: None,
         }),
+        None,
     );
     let reply = handle
         .try_submit(order("req-1", Side::Sell, 100, 1))
@@ -278,11 +278,11 @@ struct CapturingCheckpointStore {
 
 #[async_trait]
 impl CheckpointStore for CapturingCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, bytes: Vec<u8>) -> Result<(), CheckpointError> {
         self.stored.lock().expect("stored lock").push(bytes);
         Ok(())
     }
@@ -309,12 +309,13 @@ async fn checkpoint_waits_for_projection_and_records_kafka_position() {
         1,
         0,
         0,
-        Some(ProjectorSpawn {
+        Some(WalProjectorSpawn {
             wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
             publisher: log.clone(),
             shipped_seq: 0,
             shipped_position: None,
         }),
+        None,
     );
 
     let reply = handle

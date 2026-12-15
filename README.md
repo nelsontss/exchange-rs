@@ -7,7 +7,8 @@ Status: early. The architecture and client API are in
 `engine-pod` implements submit/cancel behind a unary gRPC `SymbolService`
 (`SubmitOrder` / `CancelOrder`), with one actor thread, bounded mailbox,
 segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
-node-loss fallback per symbol; there is no report or market-events stream yet.
+node-loss fallback plus public `market.events` and private `private.reports`
+projection per symbol; the gateway/WS consumers are still future work.
 
 ## Repository layout
 
@@ -44,19 +45,27 @@ durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000,
 and only once all records through the checkpoint are Kafka-acknowledged when
 Kafka is enabled).
 
-Set `ENGINE_POD_KAFKA_BROKERS` to enable WAL shipping; `ENGINE_POD_KAFKA_TOPIC`
-defaults to `engine.wal.commands`. Records are the binary WAL frames keyed by
-symbol; Kafka records are at-least-once and deduped by `symbol_seq`. Without
-brokers configured the pod runs local-only (no Projector / Kafka fallback).
+Set `ENGINE_POD_KAFKA_BROKERS` to enable Kafka; `ENGINE_POD_KAFKA_TOPIC`
+defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
+`market.events` and `ENGINE_POD_KAFKA_PRIVATE_TOPIC` to `private.reports`.
+WAL records are binary frames keyed by symbol; market events are public-safe
+protobuf records with contiguous public offsets; private reports carry
+per-participant order/report fields with deterministic event ids. Kafka records
+are at-least-once (dedupe public by offset, private by event id, WAL by
+`symbol_seq`). Without brokers configured the pod runs local-only (no
+projectors / Kafka fallback).
 With Kafka enabled, a missing local WAL directory on startup triggers
 node-loss fallback from the checkpoint object + Kafka tail; retention gaps or
 an unavailable broker on that path refuse startup.
 
 ## What the engine gives us
 
-`matching-engine-rs` 0.1.0 provides price-time matching for limit orders with
-GTC, post-only, IOC and FOK, an ordered event stream over a bounded broadcast
-ring, a read-only L2 book, and in-memory checkpoint/restore.
+`matching-engine-rs` 0.2.0 provides price-time matching for limit orders with
+GTC, post-only, IOC and FOK, synchronous per-command event collection
+(`submit_with_events`/`submit_to`, `cancel_with_events`/`cancel_to`) in addition
+to the ordered broadcast event stream, a read-only L2 book, and in-memory
+checkpoint/restore. The exchange-rs Event Projector uses the synchronous
+collection API so no single-command sweep can overrun a broadcast ring.
 
 It deliberately has no persistence, accounts, balances, fees, risk or
 networking. Those are this repository's problem, if the use cases need them.

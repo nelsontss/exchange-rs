@@ -9,4 +9,4 @@ pub use order::{
     SubmitAck,
 };
 pub(crate) use pod::symbol_storage_name;
-pub use pod::{DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAILBOX_CAPACITY, Pod, PodConfig};
+pub use pod::{DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAILBOX_CAPACITY, Pod, PodConfig, PodError};

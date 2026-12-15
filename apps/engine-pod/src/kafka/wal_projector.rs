@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use super::{WalPublisher, WalReader};
 use crate::engine::symbol_actor::ActorControl;
 
-pub(crate) fn spawn_projector(
+pub(crate) fn spawn_wal_projector(
     symbol: Symbol,
     wal_reader: Arc<dyn WalReader>,
     publisher: Arc<dyn WalPublisher>,
@@ -21,7 +21,7 @@ pub(crate) fn spawn_projector(
     control: Sender<ActorControl>,
     initial_shipped_seq: u64,
 ) -> JoinHandle<()> {
-    tokio::spawn(run_projector(
+    tokio::spawn(run_wal_projector(
         symbol,
         wal_reader,
         publisher,
@@ -32,7 +32,7 @@ pub(crate) fn spawn_projector(
     ))
 }
 
-async fn run_projector(
+async fn run_wal_projector(
     symbol: Symbol,
     wal_reader: Arc<dyn WalReader>,
     publisher: Arc<dyn WalPublisher>,

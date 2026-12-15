@@ -17,8 +17,11 @@ futures-util.workspace = true
 matching-engine-rs.workspace = true
 rdkafka.workspace = true
 object_store.workspace = true
+prost.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]

@@ -7,6 +7,7 @@ use tonic::transport::{Server, server::TcpIncoming};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
     let addr: SocketAddr = env::var("ENGINE_POD_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:50051".to_string())
         .parse()?;
@@ -26,7 +27,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(brokers) = env::var("ENGINE_POD_KAFKA_BROKERS") {
         let topic = env::var("ENGINE_POD_KAFKA_TOPIC")
             .unwrap_or_else(|_| "engine.wal.commands".to_string());
-        config = config.with_kafka(KafkaConfig::new(brokers, topic));
+        let mut kafka = KafkaConfig::new(brokers, topic);
+        if let Ok(market_topic) = env::var("ENGINE_POD_KAFKA_MARKET_TOPIC") {
+            let private_topic = env::var("ENGINE_POD_KAFKA_PRIVATE_TOPIC")
+                .unwrap_or_else(|_| "private.reports".to_string());
+            kafka = kafka.with_event_topics(market_topic, private_topic);
+        } else if let Ok(private_topic) = env::var("ENGINE_POD_KAFKA_PRIVATE_TOPIC") {
+            kafka = kafka.with_event_topics("market.events", private_topic);
+        }
+        config = config.with_kafka(kafka);
     }
     let pod = Pod::open_with_config(&data_dir, symbols, config).await?;
 

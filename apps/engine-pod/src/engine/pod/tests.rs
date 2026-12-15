@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 
 use super::Pod;
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointError, CheckpointStore};
 use crate::engine::symbol_engine::SymbolEngine;
 use crate::engine::{
     CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, RejectCode, SubmitAck,
@@ -30,11 +30,11 @@ struct TestCheckpointStore;
 
 #[async_trait]
 impl CheckpointStore for TestCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
         Ok(())
     }
 }
@@ -529,7 +529,7 @@ async fn spawn_kafka_pod(
     checkpoint_objects: Arc<dyn ObjectStore>,
     kafka_log: Arc<FakeKafka>,
     checkpoint_interval: u64,
-) -> Result<Pod, WalError> {
+) -> Result<Pod, super::PodError> {
     let data_root = data_dir.clone();
     let kafka_runtime = fake_kafka_runtime(kafka_log, data_dir);
     Pod::with_engines_and_kafka(
@@ -839,4 +839,239 @@ async fn unshipped_tail_is_rpo_on_node_loss() {
         .unwrap(),
     );
     assert_eq!(next.order_id, OrderId::new(3));
+}
+
+use exchange_proto::exchange::v1::{
+    DoneReason as ProtoDoneReason, FillRole as ProtoFillRole, Side as ProtoSide,
+    market_event_envelope, private_report_envelope,
+};
+
+async fn wait_public_count(kafka: &FakeKafka, symbol: &Symbol, count: usize) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if kafka.public_events(symbol).len() >= count {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("public events reached count");
+}
+
+async fn wait_private_count(kafka: &FakeKafka, symbol: &Symbol, count: usize) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if kafka.private_reports(symbol).len() >= count {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("private reports reached count");
+}
+
+#[tokio::test]
+async fn event_projector_emits_public_events_and_private_reports() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+    let pod = spawn_kafka_pod(data_dir, checkpoint_objects, kafka.clone(), u64::MAX / 2)
+        .await
+        .expect("open pod");
+
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    accepted(
+        pod.submit(order("req-2", "bob", Side::Buy, 100, 3, TimeInForce::Gtc))
+            .await
+            .unwrap(),
+    );
+    let cancelled = cancelled(pod.cancel(cancel_request("alice", 1)).await.unwrap());
+    assert_eq!(cancelled.order_id, OrderId::new(1));
+    assert_eq!(
+        rejected(
+            pod.submit(order(
+                "req-fok",
+                "carol",
+                Side::Buy,
+                100,
+                5,
+                TimeInForce::Fok,
+            ))
+            .await
+            .unwrap()
+        ),
+        RejectCode::InsufficientLiquidity
+    );
+
+    // maker rest (2 public) + crossing taker (3 public) + cancel (2 public)
+    wait_public_count(&kafka, &symbol, 7).await;
+    // maker ack (1) + taker ack/fill/fill/done (4) + cancel ack/done (2) + reject (1)
+    wait_private_count(&kafka, &symbol, 8).await;
+
+    let public = kafka.public_events(&symbol);
+    assert_eq!(public.len(), 7);
+    for (index, event) in public.iter().enumerate() {
+        assert_eq!(event.offset, index as u64 + 1, "contiguous public offset");
+        assert_eq!(event.symbol, BTC);
+    }
+    // Trade for the crossing fill (offset 3).
+    assert_eq!(public[2].command_seq, 2);
+    let Some(market_event_envelope::Kind::Trade(trade)) = &public[2].kind else {
+        panic!("expected trade event, got {:?}", public[2].kind);
+    };
+    assert_eq!(trade.price_ticks, 100);
+    assert_eq!(trade.quantity_lots, 3);
+    assert_eq!(trade.taker_side, ProtoSide::Buy as i32);
+
+    let private = kafka.private_reports(&symbol);
+    let mut event_ids = std::collections::BTreeSet::new();
+    for report in &private {
+        assert!(
+            event_ids.insert(report.event_id.clone()),
+            "unique event ids"
+        );
+        assert_eq!(report.symbol, BTC);
+    }
+
+    // Alice's maker ack is the first report.
+    assert_eq!(private[0].participant, "alice");
+    let Some(private_report_envelope::Kind::Ack(ack)) = &private[0].kind else {
+        panic!("expected ack");
+    };
+    assert_eq!(ack.request_id, "req-1");
+    assert_eq!(ack.order.as_ref().unwrap().order_id, "1");
+
+    // Bob's taker ack, then taker/maker fills, then bob done.
+    assert_eq!(private[1].participant, "bob");
+    assert!(matches!(
+        private[1].kind,
+        Some(private_report_envelope::Kind::Ack(_))
+    ));
+    let Some(private_report_envelope::Kind::Fill(taker_fill)) = &private[2].kind else {
+        panic!("expected taker fill");
+    };
+    assert_eq!(private[2].participant, "bob");
+    assert_eq!(taker_fill.role, ProtoFillRole::Taker as i32);
+    assert_eq!(taker_fill.side, ProtoSide::Buy as i32);
+    assert_eq!(taker_fill.request_id, "req-2");
+    let Some(private_report_envelope::Kind::Fill(maker_fill)) = &private[3].kind else {
+        panic!("expected maker fill");
+    };
+    assert_eq!(private[3].participant, "alice");
+    assert_eq!(maker_fill.role, ProtoFillRole::Maker as i32);
+    assert_eq!(maker_fill.side, ProtoSide::Sell as i32);
+    assert_eq!(maker_fill.request_id, "req-1");
+    assert_eq!(taker_fill.fill_id, maker_fill.fill_id);
+    assert_eq!(private[3].ts_micros, private[2].ts_micros);
+    let Some(private_report_envelope::Kind::Done(done)) = &private[4].kind else {
+        panic!("expected taker done");
+    };
+    assert_eq!(private[4].participant, "bob");
+    assert_eq!(done.reason, ProtoDoneReason::Filled as i32);
+    assert_eq!(done.filled_lots, 3);
+
+    // Cancel produces cancel_ack + done(cancelled) for alice.
+    let Some(private_report_envelope::Kind::CancelAck(cancel_ack)) = &private[5].kind else {
+        panic!("expected cancel ack");
+    };
+    assert_eq!(private[5].participant, "alice");
+    assert_eq!(cancel_ack.request_id, "cancel-1");
+    let Some(private_report_envelope::Kind::Done(done)) = &private[6].kind else {
+        panic!("expected cancelled done");
+    };
+    assert_eq!(done.reason, ProtoDoneReason::Cancelled as i32);
+    assert_eq!(done.filled_lots, 3);
+    assert_eq!(done.remaining_lots, 2);
+
+    // Rejected FOK emits reject only, no public event.
+    assert_eq!(private[7].participant, "carol");
+    let Some(private_report_envelope::Kind::Reject(reject)) = &private[7].kind else {
+        panic!("expected reject");
+    };
+    assert_eq!(reject.code, "insufficient_liquidity");
+    assert_eq!(public.len(), 7);
+}
+
+#[tokio::test]
+async fn event_publish_failure_retries_pending_batch_once() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+    let pod = spawn_kafka_pod(data_dir, checkpoint_objects, kafka.clone(), u64::MAX / 2)
+        .await
+        .expect("open pod");
+
+    kafka.fail_next_events(2);
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    wait_private_count(&kafka, &symbol, 1).await;
+    wait_public_count(&kafka, &symbol, 2).await;
+    // Retries reuse the pending batch: shadow state was not re-applied.
+    assert_eq!(kafka.private_reports(&symbol).len(), 1);
+    assert_eq!(kafka.public_events(&symbol).len(), 2);
+}
+
+#[tokio::test]
+async fn checkpoint_waits_for_event_projector_ack() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let (entered_rx, release_tx) = kafka.block_next_event_publish();
+    let pod = spawn_kafka_pod(data_dir.clone(), checkpoint_objects, kafka.clone(), 1)
+        .await
+        .expect("open pod");
+
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    timeout(Duration::from_secs(1), entered_rx)
+        .await
+        .expect("event publish enters")
+        .expect("entered signal");
+    wait_until(|| kafka.records_for(&Symbol::from(BTC)).len() == 1).await;
+    sleep(Duration::from_millis(30)).await;
+    assert!(
+        !wal_empty(&data_dir),
+        "checkpoint/trim must wait for event projector ack"
+    );
+
+    release_tx.send(()).expect("release event publish");
+    wait_until(|| wal_empty(&data_dir)).await;
 }

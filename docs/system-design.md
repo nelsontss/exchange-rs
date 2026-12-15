@@ -355,11 +355,15 @@ replication and pay milliseconds. That is the explicit trade.
   (`LevelChanged`, `BboChanged`).
 - **Book builders** consume a partition from a snapshot offset, apply deltas,
   serve snapshot + delta to WebSocket clients, and detect gaps by offset.
-- **Reports** (`ack`, `fill`, `done`, `rejected`) go directly to the client's
-  gateway, ordered per `(client, symbol)`, and are pushed on the client's
-  private WebSocket. The stream is live-only; clients reconcile missed reports
-  through the REST queries in [api.md](api.md). Reports are optionally mirrored
-  to `audit.reports`.
+- **Reports** (`ack`, `fill`, `done`, `rejected`) are projected by each
+  symbol's shadow Event Projector to Kafka `private.reports` (keyed by
+  participant + symbol), ordered per `(participant, symbol)`, with
+  deterministic event ids; the WS gateway/report router consumes them for the
+  client's private WebSocket. Public-safe `Trade`/`LevelChanged`/`BboChanged`
+  events go to `market.events` with a contiguous per-symbol public offset.
+  Reports/events are at-least-once and deduped by event id/offset; the live
+  WebSocket is still live-only and clients reconcile missed reports through
+  the REST queries in [api.md](api.md).
 - **Rejects** are logged in the local WAL and mirrored for audit, even though
   the engine emits no event for them.
 - **Archive** consumes `market.events` (and the audit mirror) into the cold DB.

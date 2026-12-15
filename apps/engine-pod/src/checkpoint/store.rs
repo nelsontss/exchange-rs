@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 
+use super::CheckpointError;
 use super::CheckpointStore;
-use crate::wal::WalError;
 
 /// Checkpoint store bound to one symbol's object key.
 pub(crate) struct ObjectStoreCheckpointStore {
@@ -23,7 +23,7 @@ impl ObjectStoreCheckpointStore {
 
 #[async_trait]
 impl CheckpointStore for ObjectStoreCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         match self.store.get(&self.path).await {
             Ok(result) => {
                 let bytes = result.bytes().await.map_err(store_error)?;
@@ -34,7 +34,7 @@ impl CheckpointStore for ObjectStoreCheckpointStore {
         }
     }
 
-    async fn store(&self, bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, bytes: Vec<u8>) -> Result<(), CheckpointError> {
         self.store
             .put(&self.path, bytes.into())
             .await
@@ -48,15 +48,17 @@ impl CheckpointStore for ObjectStoreCheckpointStore {
 /// builder.
 pub(crate) fn object_store_from_url(
     url: &str,
-) -> Result<(Arc<dyn ObjectStore>, ObjectPath), WalError> {
+) -> Result<(Arc<dyn ObjectStore>, ObjectPath), CheckpointError> {
     let parsed = url::Url::parse(url).map_err(|error| {
-        WalError::Storage(format!("invalid checkpoint store url {url}: {error}"))
+        CheckpointError::Storage(format!("invalid checkpoint store url {url}: {error}"))
     })?;
-    let (store, path) = object_store::parse_url_opts(&parsed, std::env::vars())
-        .map_err(|error| WalError::Storage(format!("open checkpoint store {url}: {error}")))?;
+    let (store, path) =
+        object_store::parse_url_opts(&parsed, std::env::vars()).map_err(|error| {
+            CheckpointError::Storage(format!("open checkpoint store {url}: {error}"))
+        })?;
     Ok((Arc::from(store), path))
 }
 
-fn store_error(error: object_store::Error) -> WalError {
-    WalError::Storage(format!("checkpoint object store: {error}"))
+fn store_error(error: object_store::Error) -> CheckpointError {
+    CheckpointError::Storage(format!("checkpoint object store: {error}"))
 }

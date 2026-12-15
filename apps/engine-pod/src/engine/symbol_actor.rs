@@ -13,7 +13,7 @@ use super::clock::Clock;
 use super::order::{CancelAck, CancelRequest, CommandError, Order, SubmitAck};
 use super::symbol_engine::SymbolCommands;
 use crate::checkpoint::{Checkpoint, CheckpointStore, KafkaPosition, encode_checkpoint};
-use crate::kafka::{WalPublisher, WalReader};
+use crate::kafka::{EventProjectorSpawn, WalPublisher, WalReader};
 use crate::wal::{LogStore, WalCommand, WalError, WalRecord};
 
 /// Maximum commands committed in one WAL fsync batch.
@@ -41,6 +41,8 @@ pub(crate) enum ActorControl {
     CheckpointFailed,
     ProjectorShipped { seq: u64, position: KafkaPosition },
     ProjectorFailed,
+    EventsShipped { seq: u64, public_offset: u64 },
+    EventProjectorFailed,
 }
 
 enum ActorEvent {
@@ -51,7 +53,7 @@ enum ActorEvent {
 }
 
 /// Kafka runtime handles for one symbol actor's Projector.
-pub(crate) struct ProjectorSpawn {
+pub(crate) struct WalProjectorSpawn {
     pub wal_reader: Arc<dyn WalReader>,
     pub publisher: Arc<dyn WalPublisher>,
     pub shipped_seq: u64,
@@ -94,6 +96,7 @@ pub(crate) struct SymbolHandle {
     _thread: Option<JoinHandle<()>>,
     _snapshotter: Option<tokio::task::JoinHandle<()>>,
     _projector: Option<tokio::task::JoinHandle<()>>,
+    _event_projector: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SymbolHandle {
@@ -108,7 +111,8 @@ impl SymbolHandle {
         checkpoint_interval: u64,
         last_checkpoint_seq: u64,
         last_seq: u64,
-        projector: Option<ProjectorSpawn>,
+        wal_projector: Option<WalProjectorSpawn>,
+        event_projector: Option<EventProjectorSpawn>,
     ) -> Self {
         assert!(mailbox_capacity > 0, "mailbox capacity must be positive");
         assert!(
@@ -126,9 +130,10 @@ impl SymbolHandle {
 
         let committed_seq = Arc::new(AtomicU64::new(last_seq));
         let notify = Arc::new(Notify::new());
-        let (projector_task, shipped_seq, shipped_position) = match projector {
+        let event_notify = Arc::new(Notify::new());
+        let (projector_task, shipped_seq, shipped_position) = match wal_projector {
             Some(projector) => {
-                let task = crate::kafka::spawn_projector(
+                let task = crate::kafka::spawn_wal_projector(
                     symbol.clone(),
                     projector.wal_reader,
                     projector.publisher,
@@ -146,6 +151,26 @@ impl SymbolHandle {
             None => (None, 0, None),
         };
         let require_shipped = projector_task.is_some();
+        let (event_projector_task, event_shipped_seq, event_shipped_offset) = match event_projector
+        {
+            Some(event_projector) => {
+                let seq = event_projector.processed_seq;
+                let offset = event_projector.public_offset;
+                (
+                    Some(crate::kafka::spawn_event_projector(
+                        symbol.clone(),
+                        event_projector,
+                        committed_seq.clone(),
+                        event_notify.clone(),
+                        control_tx.clone(),
+                    )),
+                    seq,
+                    offset,
+                )
+            }
+            None => (None, 0, 0),
+        };
+        let require_event_shipped = event_projector_task.is_some();
 
         let (sender, receiver) = crossbeam_channel::bounded(mailbox_capacity);
         let thread_name = format!("symbol-{symbol}");
@@ -164,9 +189,13 @@ impl SymbolHandle {
                     last_seq,
                     committed_seq,
                     notify,
+                    event_notify,
                     require_shipped,
                     shipped_seq,
                     shipped_position,
+                    require_event_shipped,
+                    event_shipped_seq,
+                    event_shipped_offset,
                 );
             })
             .expect("spawn symbol actor thread");
@@ -175,6 +204,7 @@ impl SymbolHandle {
             _thread: Some(thread),
             _snapshotter: Some(snapshotter),
             _projector: projector_task,
+            _event_projector: event_projector_task,
         }
     }
 
@@ -216,6 +246,9 @@ impl Drop for SymbolHandle {
         if let Some(task) = self._snapshotter.take() {
             task.abort();
         }
+        if let Some(task) = self._event_projector.take() {
+            task.abort();
+        }
     }
 }
 
@@ -239,6 +272,7 @@ async fn run_snapshotter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_control(
     control: ActorControl,
     store: &mut Box<dyn LogStore>,
@@ -246,6 +280,9 @@ fn apply_control(
     last_checkpoint_seq: &mut u64,
     shipped_seq: &mut u64,
     shipped_position: &mut Option<KafkaPosition>,
+    event_shipped_seq: &mut u64,
+    event_shipped_offset: &mut u64,
+    event_projector_failed: &mut bool,
 ) -> bool {
     match control {
         ActorControl::CheckpointDurable(seq) => {
@@ -264,6 +301,17 @@ fn apply_control(
             }
             true
         }
+        ActorControl::EventsShipped { seq, public_offset } => {
+            if seq >= *event_shipped_seq {
+                *event_shipped_seq = seq;
+                *event_shipped_offset = public_offset;
+            }
+            true
+        }
+        ActorControl::EventProjectorFailed => {
+            *event_projector_failed = true;
+            true
+        }
     }
 }
 
@@ -278,9 +326,13 @@ fn maybe_trigger_checkpoint<E: SymbolCommands>(
     require_shipped: bool,
     shipped_seq: u64,
     shipped_position: &Option<KafkaPosition>,
+    require_event_shipped: bool,
+    event_shipped_seq: u64,
+    event_shipped_offset: u64,
+    event_projector_failed: bool,
     checkpoint_interval: u64,
 ) -> bool {
-    if *checkpoint_in_flight {
+    if *checkpoint_in_flight || event_projector_failed {
         return true;
     }
     if last_seq.saturating_sub(last_checkpoint_seq) < checkpoint_interval {
@@ -289,12 +341,20 @@ fn maybe_trigger_checkpoint<E: SymbolCommands>(
     if require_shipped && shipped_seq < last_seq {
         return true;
     }
+    if require_event_shipped && event_shipped_seq < last_seq {
+        return true;
+    }
 
     let Some(next_segment_seq) = last_seq.checked_add(1) else {
         return false;
     };
     let checkpoint = Checkpoint {
         last_symbol_seq: last_seq,
+        last_public_offset: if require_event_shipped {
+            event_shipped_offset
+        } else {
+            0
+        },
         kafka_position: if require_shipped {
             shipped_position.clone()
         } else {
@@ -325,11 +385,16 @@ fn run_actor<E: SymbolCommands>(
     mut last_seq: u64,
     committed_seq: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    event_notify: Arc<Notify>,
     require_shipped: bool,
     mut shipped_seq: u64,
     mut shipped_position: Option<KafkaPosition>,
+    require_event_shipped: bool,
+    mut event_shipped_seq: u64,
+    mut event_shipped_offset: u64,
 ) {
     let mut checkpoint_in_flight = false;
+    let mut event_projector_failed = false;
 
     loop {
         while let Ok(message) = control.try_recv() {
@@ -340,6 +405,9 @@ fn run_actor<E: SymbolCommands>(
                 &mut last_checkpoint_seq,
                 &mut shipped_seq,
                 &mut shipped_position,
+                &mut event_shipped_seq,
+                &mut event_shipped_offset,
+                &mut event_projector_failed,
             ) {
                 return;
             }
@@ -353,6 +421,10 @@ fn run_actor<E: SymbolCommands>(
                 require_shipped,
                 shipped_seq,
                 &shipped_position,
+                require_event_shipped,
+                event_shipped_seq,
+                event_shipped_offset,
+                event_projector_failed,
                 checkpoint_interval,
             ) {
                 return;
@@ -381,6 +453,9 @@ fn run_actor<E: SymbolCommands>(
                     &mut last_checkpoint_seq,
                     &mut shipped_seq,
                     &mut shipped_position,
+                    &mut event_shipped_seq,
+                    &mut event_shipped_offset,
+                    &mut event_projector_failed,
                 ) {
                     return;
                 }
@@ -394,6 +469,10 @@ fn run_actor<E: SymbolCommands>(
                     require_shipped,
                     shipped_seq,
                     &shipped_position,
+                    require_event_shipped,
+                    event_shipped_seq,
+                    event_shipped_offset,
+                    event_projector_failed,
                     checkpoint_interval,
                 ) {
                     return;
@@ -447,6 +526,7 @@ fn run_actor<E: SymbolCommands>(
 
         committed_seq.store(last_seq, Ordering::Release);
         notify.notify_one();
+        event_notify.notify_one();
 
         if !maybe_trigger_checkpoint(
             &engine,
@@ -458,6 +538,10 @@ fn run_actor<E: SymbolCommands>(
             require_shipped,
             shipped_seq,
             &shipped_position,
+            require_event_shipped,
+            event_shipped_seq,
+            event_shipped_offset,
+            event_projector_failed,
             checkpoint_interval,
         ) {
             return;

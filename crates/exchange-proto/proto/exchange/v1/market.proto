@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+package exchange.v1;
+
+import "exchange/v1/engine.proto";
+
+// Public market-data record. Never contains participant, request or order ids.
+message MarketEventEnvelope {
+  uint64 offset = 1;
+  uint64 command_seq = 2;
+  int64 ts_micros = 3;
+  string symbol = 4;
+
+  oneof kind {
+    Trade trade = 5;
+    LevelChanged level_changed = 6;
+    BboChanged bbo_changed = 7;
+  }
+}
+
+message Trade {
+  int64 price_ticks = 1;
+  uint64 quantity_lots = 2;
+  Side taker_side = 3;
+}
+
+message LevelChanged {
+  Side side = 1;
+  int64 price_ticks = 2;
+  uint64 quantity_lots = 3;
+}
+
+message BookLevel {
+  int64 price_ticks = 1;
+  uint64 quantity_lots = 2;
+}
+
+message BboChanged {
+  BookLevel bid = 1;
+  BookLevel ask = 2;
+}
+
+// Private per-participant report.
+message PrivateReportEnvelope {
+  string event_id = 1;
+  uint64 command_seq = 2;
+  int64 ts_micros = 3;
+  string symbol = 4;
+  string participant = 5;
+
+  oneof kind {
+    AckReport ack = 6;
+    RejectReport reject = 7;
+    CancelAckReport cancel_ack = 8;
+    FillReport fill = 9;
+    DoneReport done = 10;
+  }
+}
+
+message AckReport {
+  string request_id = 1;
+  OrderInfo order = 2;
+}
+
+message RejectReport {
+  string request_id = 1;
+  string code = 2;
+}
+
+message CancelAckReport {
+  string request_id = 1;
+  OrderInfo order = 2;
+}
+
+message FillReport {
+  string fill_id = 1;
+  string request_id = 2;
+  string order_id = 3;
+  int64 price_ticks = 4;
+  uint64 quantity_lots = 5;
+  Side side = 6;
+  FillRole role = 7;
+  Side taker_side = 8;
+}
+
+enum FillRole {
+  FILL_ROLE_UNSPECIFIED = 0;
+  FILL_ROLE_MAKER = 1;
+  FILL_ROLE_TAKER = 2;
+}
+
+message DoneReport {
+  string order_id = 1;
+  DoneReason reason = 2;
+  uint64 filled_lots = 3;
+  uint64 remaining_lots = 4;
+}
+
+enum DoneReason {
+  DONE_REASON_UNSPECIFIED = 0;
+  DONE_REASON_FILLED = 1;
+  DONE_REASON_CANCELLED = 2;
+}

@@ -9,12 +9,14 @@ use async_trait::async_trait;
 use exchange_domain::Symbol;
 use tokio::sync::oneshot;
 
+use exchange_proto::exchange::v1::{MarketEventEnvelope, PrivateReportEnvelope};
+
 use super::{
-    FileWalReader, KafkaRecovered, KafkaRuntime, KafkaWalSource, PublishedBatch, WalPublisher,
-    WalReader,
+    EventPublisher, FileWalReader, KafkaError, KafkaRecovered, KafkaRuntime, KafkaWalSource,
+    PublishedBatch, WalPublisher, WalReader,
 };
 use crate::checkpoint::KafkaPosition;
-use crate::wal::{WalError, WalRecord};
+use crate::wal::WalRecord;
 
 #[derive(Clone)]
 struct FakeMessage {
@@ -37,6 +39,11 @@ pub(crate) struct FakeKafka {
     gate_entered: Mutex<Option<oneshot::Sender<()>>>,
     gate_release: Mutex<Option<oneshot::Receiver<()>>>,
     failures: AtomicUsize,
+    event_gate_entered: Mutex<Option<oneshot::Sender<()>>>,
+    event_gate_release: Mutex<Option<oneshot::Receiver<()>>>,
+    event_failures: AtomicUsize,
+    public_events: Mutex<Vec<(String, MarketEventEnvelope)>>,
+    private_reports: Mutex<Vec<(String, PrivateReportEnvelope)>>,
 }
 
 impl FakeKafka {
@@ -53,6 +60,11 @@ impl FakeKafka {
             gate_entered: Mutex::new(None),
             gate_release: Mutex::new(None),
             failures: AtomicUsize::new(0),
+            event_gate_entered: Mutex::new(None),
+            event_gate_release: Mutex::new(None),
+            event_failures: AtomicUsize::new(0),
+            public_events: Mutex::new(Vec::new()),
+            private_reports: Mutex::new(Vec::new()),
         }
     }
 
@@ -102,6 +114,38 @@ impl FakeKafka {
             *next = offset;
         }
     }
+
+    pub(crate) fn block_next_event_publish(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.event_gate_entered.lock().expect("gate lock") = Some(entered_tx);
+        *self.event_gate_release.lock().expect("gate lock") = Some(release_rx);
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn fail_next_events(&self, count: usize) {
+        self.event_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn public_events(&self, symbol: &Symbol) -> Vec<MarketEventEnvelope> {
+        self.public_events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|(key, _)| key == symbol.as_str())
+            .map(|(_, event)| event.clone())
+            .collect()
+    }
+
+    pub(crate) fn private_reports(&self, symbol: &Symbol) -> Vec<PrivateReportEnvelope> {
+        self.private_reports
+            .lock()
+            .expect("reports lock")
+            .iter()
+            .filter(|(key, _)| key.ends_with(&format!(":{}", symbol.as_str())))
+            .map(|(_, report)| report.clone())
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -110,7 +154,7 @@ impl WalPublisher for FakeKafka {
         &self,
         symbol: &Symbol,
         records: &[WalRecord],
-    ) -> Result<PublishedBatch, WalError> {
+    ) -> Result<PublishedBatch, KafkaError> {
         let entered = self.gate_entered.lock().expect("gate lock").take();
         let release = self.gate_release.lock().expect("gate lock").take();
         if let Some(entered) = entered {
@@ -122,12 +166,12 @@ impl WalPublisher for FakeKafka {
         let failures = self.failures.load(Ordering::SeqCst);
         if failures > 0 {
             self.failures.fetch_sub(1, Ordering::SeqCst);
-            return Err(WalError::Storage(
+            return Err(KafkaError::Backend(
                 "simulated kafka publish failure".to_string(),
             ));
         }
         let Some(last) = records.last() else {
-            return Err(WalError::Storage("empty publish".to_string()));
+            return Err(KafkaError::Backend("empty publish".to_string()));
         };
         let partition = self.partition_for(symbol);
         let mut state = self.state.lock().expect("state lock");
@@ -163,31 +207,31 @@ impl KafkaWalSource for FakeKafka {
         symbol: &Symbol,
         checkpoint: Option<&KafkaPosition>,
         base_seq: u64,
-    ) -> Result<KafkaRecovered, WalError> {
+    ) -> Result<KafkaRecovered, KafkaError> {
         let partition = self.partition_for(symbol);
         let state = self.state.lock().expect("state lock");
         let high = *state.next_offsets.get(&partition).unwrap_or(&0);
         let low = *state.log_starts.get(&partition).unwrap_or(&0);
         let start = if let Some(position) = checkpoint {
             if position.topic != self.topic {
-                return Err(WalError::Storage("checkpoint topic mismatch".to_string()));
+                return Err(KafkaError::Backend("checkpoint topic mismatch".to_string()));
             }
             if position.partition != partition {
-                return Err(WalError::Storage(
+                return Err(KafkaError::Backend(
                     "checkpoint partition mismatch".to_string(),
                 ));
             }
             let start = position
                 .offset
                 .checked_add(1)
-                .ok_or_else(|| WalError::Corrupt("kafka offset overflow".to_string()))?;
+                .ok_or_else(|| KafkaError::Corrupt("kafka offset overflow".to_string()))?;
             if start < low {
-                return Err(WalError::Storage(
+                return Err(KafkaError::Backend(
                     "checkpoint kafka offset deleted by retention".to_string(),
                 ));
             }
             if start > high {
-                return Err(WalError::Storage(
+                return Err(KafkaError::Backend(
                     "checkpoint kafka offset beyond log end".to_string(),
                 ));
             }
@@ -201,7 +245,7 @@ impl KafkaWalSource for FakeKafka {
         let mut last_position = None;
         for offset in start..high {
             let Some(message) = state.messages.get(&(partition, offset)) else {
-                return Err(WalError::Sequence {
+                return Err(KafkaError::Sequence {
                     expected: last_seq.saturating_add(1),
                     found: last_seq,
                 });
@@ -214,9 +258,9 @@ impl KafkaWalSource for FakeKafka {
             }
             let expected = last_seq
                 .checked_add(1)
-                .ok_or_else(|| WalError::Corrupt("symbol sequence overflow".to_string()))?;
+                .ok_or_else(|| KafkaError::Corrupt("symbol sequence overflow".to_string()))?;
             if message.record.symbol_seq != expected {
-                return Err(WalError::Sequence {
+                return Err(KafkaError::Sequence {
                     expected,
                     found: message.record.symbol_seq,
                 });
@@ -236,8 +280,66 @@ impl KafkaWalSource for FakeKafka {
     }
 }
 
+#[async_trait]
+impl EventPublisher for FakeKafka {
+    async fn publish_public(
+        &self,
+        symbol: &Symbol,
+        events: &[MarketEventEnvelope],
+    ) -> Result<(), KafkaError> {
+        self.wait_event_gate().await;
+        if self.event_failures.load(Ordering::SeqCst) > 0 {
+            self.event_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(KafkaError::Backend(
+                "simulated event publish failure".to_string(),
+            ));
+        }
+        let mut log = self.public_events.lock().expect("events lock");
+        for event in events {
+            log.push((symbol.as_str().to_string(), event.clone()));
+        }
+        Ok(())
+    }
+
+    async fn publish_private(
+        &self,
+        symbol: &Symbol,
+        reports: &[PrivateReportEnvelope],
+    ) -> Result<(), KafkaError> {
+        self.wait_event_gate().await;
+        if self.event_failures.load(Ordering::SeqCst) > 0 {
+            self.event_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(KafkaError::Backend(
+                "simulated event publish failure".to_string(),
+            ));
+        }
+        let mut log = self.private_reports.lock().expect("reports lock");
+        for report in reports {
+            log.push((
+                format!("{}:{}", report.participant, symbol.as_str()),
+                report.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl FakeKafka {
+    async fn wait_event_gate(&self) {
+        let entered = self.event_gate_entered.lock().expect("gate lock").take();
+        let release = self.event_gate_release.lock().expect("gate lock").take();
+        if let Some(entered) = entered {
+            let _ = entered.send(());
+        }
+        if let Some(release) = release {
+            let _ = release.await;
+        }
+    }
+}
+
 pub(crate) fn fake_kafka_runtime(log: Arc<FakeKafka>, data_dir: PathBuf) -> KafkaRuntime {
     let publisher = log.clone() as Arc<dyn WalPublisher>;
+    let event_publisher = log.clone() as Arc<dyn EventPublisher>;
     let source = log as Arc<dyn KafkaWalSource>;
     let wal_reader_factory = Arc::new(move |symbol: &Symbol| {
         let dir = data_dir
@@ -247,6 +349,7 @@ pub(crate) fn fake_kafka_runtime(log: Arc<FakeKafka>, data_dir: PathBuf) -> Kafk
     });
     KafkaRuntime {
         publisher,
+        event_publisher,
         source,
         wal_reader_factory,
     }

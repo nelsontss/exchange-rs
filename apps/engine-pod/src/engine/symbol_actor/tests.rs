@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 use super::SymbolHandle;
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointError, CheckpointStore};
 use crate::engine::clock::SystemClock;
 use crate::engine::order::{CancelAck, CancelRequest, Order, SubmitAck};
 use crate::engine::symbol_engine::{SymbolCheckpoint, SymbolCommands, SymbolEngine};
@@ -45,7 +45,7 @@ impl SymbolCommands for RecordingEngine {
         self.inner.capture_checkpoint()
     }
 
-    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, WalError> {
+    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, CheckpointError> {
         Ok(Self {
             inner: SymbolEngine::restore_checkpoint(checkpoint)?,
             events: Arc::new(Mutex::new(Vec::new())),
@@ -57,11 +57,11 @@ struct NoopCheckpointStore;
 
 #[async_trait]
 impl CheckpointStore for NoopCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
         Ok(())
     }
 }
@@ -130,6 +130,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         0,
         0,
         None,
+        None,
     );
 
     let reply = handle.try_submit(order("req-1")).expect("enqueue");
@@ -166,6 +167,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         u64::MAX,
         0,
         0,
+        None,
         None,
     );
 
@@ -226,6 +228,7 @@ async fn queued_commands_share_one_wal_sync_batch() {
         0,
         0,
         None,
+        None,
     );
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");
@@ -260,11 +263,11 @@ struct GatedCheckpointStore {
 
 #[async_trait]
 impl CheckpointStore for GatedCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, bytes: Vec<u8>) -> Result<(), WalError> {
+    async fn store(&self, bytes: Vec<u8>) -> Result<(), CheckpointError> {
         if let Some(entered) = self.entered.lock().expect("entered lock").take() {
             let _ = entered.send(());
         }
@@ -311,6 +314,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         1,
         0,
         0,
+        None,
         None,
     );
 
@@ -359,12 +363,14 @@ struct FailingCheckpointStore;
 
 #[async_trait]
 impl CheckpointStore for FailingCheckpointStore {
-    async fn load(&self) -> Result<Option<Vec<u8>>, WalError> {
+    async fn load(&self) -> Result<Option<Vec<u8>>, CheckpointError> {
         Ok(None)
     }
 
-    async fn store(&self, _bytes: Vec<u8>) -> Result<(), WalError> {
-        Err(WalError::Storage("simulated upload failure".to_string()))
+    async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
+        Err(CheckpointError::Storage(
+            "simulated upload failure".to_string(),
+        ))
     }
 }
 
@@ -395,6 +401,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         1,
         0,
         0,
+        None,
         None,
     );
 

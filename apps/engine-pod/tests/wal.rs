@@ -2,7 +2,8 @@ use std::fs;
 use std::io::Write;
 
 use engine_pod::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, SubmitAck, WalError,
+    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, PodError, SubmitAck,
+    WalError,
 };
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 
@@ -213,7 +214,7 @@ async fn corruption_before_tail_refuses_open() {
 
     let result = Pod::open(dir.path(), symbols).await;
     assert!(
-        matches!(result, Err(WalError::Corrupt(_))),
+        matches!(result, Err(PodError::Wal(WalError::Corrupt(_)))),
         "expected corrupt WAL startup failure"
     );
 }
