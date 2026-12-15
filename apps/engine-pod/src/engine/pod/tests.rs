@@ -1,12 +1,38 @@
-use engine_pod::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, Pod, RejectCode, SubmitAck,
-};
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
+
+use super::Pod;
+use crate::engine::symbol_engine::SymbolEngine;
+use crate::engine::{
+    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, RejectCode, SubmitAck,
+};
+use crate::wal::{LogStore, WalError, WalRecord};
 
 const BTC: &str = "BTC-USD";
 
+/// No-op log store for tests that do not exercise WAL persistence.
+struct TestLog;
+
+impl LogStore for TestLog {
+    fn append(&mut self, _records: &[WalRecord]) -> Result<(), WalError> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), WalError> {
+        Ok(())
+    }
+}
+
+fn test_pod(symbols: Vec<Symbol>, mailbox_capacity: usize) -> Pod {
+    Pod::with_engines(
+        symbols,
+        mailbox_capacity,
+        |symbol| SymbolEngine::new(symbol.clone()),
+        |_| Box::new(TestLog) as Box<dyn LogStore>,
+    )
+}
+
 fn pod() -> Pod {
-    Pod::new(vec![Symbol::from(BTC)])
+    test_pod(vec![Symbol::from(BTC)], super::DEFAULT_MAILBOX_CAPACITY)
 }
 
 fn order(
@@ -258,7 +284,10 @@ async fn quantity_overflow_is_rejected() {
 
 #[tokio::test]
 async fn symbols_have_independent_engines() {
-    let pod = Pod::new(vec![Symbol::from(BTC), Symbol::from("ETH-USD")]);
+    let pod = test_pod(
+        vec![Symbol::from(BTC), Symbol::from("ETH-USD")],
+        super::DEFAULT_MAILBOX_CAPACITY,
+    );
 
     let btc = accepted(
         pod.submit(order(

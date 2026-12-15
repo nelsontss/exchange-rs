@@ -46,18 +46,21 @@ crates/               reusable library crates
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
 apps/                 deployable binaries (one process per app)
-  engine-pod/         symbol engines around the matching engine + gRPC service
+  engine-pod/         symbol actors with WAL around the matching engine + gRPC service
 docs/                 system design and client API
 ```
 
 Current state: `exchange-domain`, `exchange-proto` and `engine-pod` exist.
 `engine-pod` has a transport-free `Pod` that routes each symbol to its own
 actor thread and bounded mailbox; each actor exclusively owns a `SymbolEngine`
-(matching engine + order registry). The gRPC `SymbolService` adapter exposes
-unary `SubmitOrder`/`CancelOrder`, uses non-blocking mailbox `try_send`, and
-returns `Overloaded` when a symbol's mailbox is full. Engine execution events
-are not consumed or returned yet; fills and other state are expected over the
-websocket/report path later. There is no WAL, report stream, or durability
+(matching engine + order registry) and a per-symbol WAL. Commands are batched,
+appended and fsynced before apply, then acked; startup recovers by replaying
+the WAL, truncating torn tail bytes and refusing corruption before the tail.
+The gRPC `SymbolService` adapter exposes unary `SubmitOrder`/`CancelOrder`,
+uses non-blocking mailbox `try_send`, and returns `Overloaded` when a symbol's
+mailbox is full. Engine execution events are not consumed or returned yet;
+fills and other state are expected over the websocket/report path later.
+There are no checkpoints, idempotency table, report stream, or WAL trimming
 yet. New apps and crates should be added only when their first slice is
 actually being built.
 

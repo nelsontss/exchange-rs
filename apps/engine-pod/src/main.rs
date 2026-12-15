@@ -12,12 +12,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let symbols =
         parse_symbols(&env::var("ENGINE_POD_SYMBOLS").unwrap_or_else(|_| "BTC-USD".to_string()));
+    let data_dir = env::var("ENGINE_POD_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     let pod = match env::var("ENGINE_POD_MAILBOX_CAPACITY") {
         Ok(value) => {
             let capacity: usize = value.parse()?;
-            Pod::with_mailbox_capacity(symbols, capacity)
+            Pod::open_with_mailbox_capacity(&data_dir, symbols, capacity)?
         }
-        Err(_) => Pod::new(symbols),
+        Err(_) => Pod::open(&data_dir, symbols)?,
     };
 
     let incoming = TcpIncoming::bind(addr)?;

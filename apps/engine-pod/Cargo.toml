@@ -8,8 +8,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 exchange-domain.workspace = true
 exchange-proto.workspace = true
 matching-engine-rs.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
