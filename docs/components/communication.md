@@ -1,0 +1,168 @@
+# Communication — architectural internals
+
+Companion to [../system-design.md](../system-design.md) §5. Client-facing
+REST/WebSocket behavior remains [../api.md](../api.md). This document covers
+the communication architecture: which paths carry commands versus events, how
+ownership and backpressure flow across each link, and where the wire contract
+can evolve.
+
+## Two planes: commands and projections
+
+```mermaid
+flowchart LR
+    subgraph CLIENT["Client edge"]
+        C["Trading / market-data clients"]
+        OG["Order gateway<br/>stateless routing edge"]
+        MD["Market-data gateway<br/>public WS"]
+    end
+
+    subgraph PODS["Engine pods — one writer per symbol"]
+        A["Symbol actor<br/>bounded mailbox + WAL"]
+        WP["WAL Projector"]
+        EP["Event Projector"]
+    end
+
+    subgraph BUS["Kafka — projection and recovery backbone"]
+        WC[("engine.wal.commands<br/>key = symbol")]
+        EV[("market.events<br/>key = symbol")]
+        PR[("private.reports<br/>key = participant:symbol")]
+    end
+
+    CP["Control plane<br/>placement · epochs · presence"]
+
+    C -->|"REST commands + private WS"| OG
+    OG -->|"gRPC SubmitOrder / CancelOrder"| A
+    A -->|"sync order info / reject"| OG
+    OG -->|"201 / typed error"| C
+    A -.->|"committed frames"| WP --> WC
+    WC -.->|"node-loss fallback only"| A
+    A -.->|"committed WAL records"| EP
+    EP -.-> EV
+    EP -.-> PR
+    EV --> MD --> C
+    PR -->|"consume · dedupe · filter"| OG
+    CP -.->|"watch: symbol→pod, epoch, config"| OG
+    CP -.->|"watch: leases, config"| A
+    CP -.->|"presence lookup"| OG
+```
+
+The **command plane** is synchronous request/response from gateway to the
+owning symbol actor. Its only durability boundary is the actor's local WAL:
+fsync then apply before the RPC reply. The **projection plane** is asynchronous
+Kafka traffic carrying public market events, private participant reports and
+WAL frames for node-loss fallback. A slow or unavailable broker never sits on
+the command/ack path; it only stalls projection progress, checkpoints and WAL
+trimming.
+
+Ownership follows the same split: gateways own client sessions and stateless
+routing; symbol actors own sequencing, WAL and matching; Kafka consumers own
+projected views. No component reads another component's mutable state.
+
+## Links and protocols
+
+| Link | Protocol | Transport | Notes |
+| --- | --- | --- | --- |
+| Client ↔ order gateway | REST submit/cancel/queries + private WebSocket reports | TLS | order entry is REST; session pinned to one gateway |
+| Client ↔ market-data gateway | public WebSocket | TLS | snapshots, deltas, trades; no order entry |
+| Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, Unix socket when co-located | commands + RPC response; `try_send`, returns `Overloaded` |
+| Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections/WAL fallback; `acks=all`, idempotent producer |
+| Kafka → order/private WS gateway | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for live delivery |
+| Kafka → market-data/archive/replay | Kafka protocol, `market.events`, `engine.wal.commands` | TCP | public events, history, fallback |
+| Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
+
+## Transport rationale and evolution seam
+
+**Why gRPC for commands.** Tonic (0.14) provides typed protobuf services,
+HTTP/2 flow control, deadlines, bidirectional streaming and mTLS/tracing with
+little code. Its loopback overhead is on the order of local fsync and does not
+dominate the ack path. Tonic supports Unix domain sockets through
+`connect_with_connector` when gateway and pod share a node.
+
+**Why not mix directions on one stream.** Commands and events have opposite
+backpressure. A command must either be accepted into the mailbox or rejected
+immediately with `Overloaded`; reports/market events can lag and be retried.
+Keeping commands on gRPC and events on Kafka prevents a slow client or broker
+from stalling command acknowledgements.
+
+**Transport fallback.** If measurements show gRPC is a large fraction of the
+ack path, the command data plane can be replaced behind a `Transport` trait
+with a length-prefixed binary frame over TCP or a Unix socket:
+
+```text
+[u32 len][u16 version][u8 op][u8 flags][u64 symbol_seq][i64 ts][payload][u32 crc32c]
+```
+
+This removes HTTP/2 framing and tonic at the cost of owning reconnect, flow
+control, versioning and schema evolution. Do not use REST/JSON, per-request
+HTTP/1.1, Kafka, or NATS on this link.
+
+**Co-location.** A central gateway tier routes across pods over TCP with mTLS.
+A sidecar gateway per pod can use a Unix socket to skip the network stack, at
+the cost of clients needing per-symbol endpoints and more connections.
+
+## Backpressure model
+
+Backpressure propagates differently on each plane:
+
+- **Command plane (gateway → pod):** the pod's gRPC handler performs a
+  non-blocking `try_send` into the symbol's bounded mailbox. A full mailbox
+  immediately returns `Overloaded` for that symbol; the handler never awaits
+  mailbox space, so a hot symbol cannot stall the RPC stream or other symbols.
+- **Actor isolation:** the actor performs only local WAL append/fsync/apply,
+  then replies. It never awaits network, Kafka or object-store I/O.
+- **Projection plane (pod → Kafka):** each per-symbol projector keeps one
+  pending batch in memory and retries with backoff on failure. Kafka lag pauses
+  checkpoints and WAL trimming (WAL grows) while matching continues.
+- **Client delivery (Kafka → edge):** private reports are consumed by the
+  order/private WS gateway, deduped and filtered to live connections; slow
+  public WebSocket consumers are disconnected (`1013`) and resubscribe for a
+  fresh snapshot.
+
+## Ordering and consistency
+
+- **Command order:** one command stream per `(gateway, pod)` preserves arrival
+  order; the actor assigns `symbol_seq` on dequeue. Client sessions are pinned
+  to one gateway so a client's own commands do not race across replicas.
+  Cross-client order is arrival order at the pod.
+- **Per-symbol independence:** no venue-wide order exists; cross-symbol audit
+  merges by `(ts, pod, symbol_seq)`.
+- **Kafka ordering:** `market.events` and `engine.wal.commands` are keyed by
+  `symbol`; `private.reports` is keyed by `participant:symbol`, ordering reports
+  per participant and symbol. Producers use `acks=all` and idempotence;
+  retries/restarts are at-least-once, deduped by sequence/offset/event id.
+- **Derived identities:** private `event_id` and `fill_id` are deterministic;
+  public `offset` is contiguous per symbol and checkpointed as
+  `last_public_offset`.
+- **Epoch fencing (future):** commands and produced records will carry the
+  epoch the sender believes owns the symbol. A pod refuses stale epochs with a
+  typed `StaleEpoch` rejection, and produce/fallback paths are fenced so an old
+  owner cannot write after a symbol moves. In-flight commands fail cleanly and
+  clients retry.
+
+## Wire contract
+
+`exchange-proto` package `exchange.v1` currently defines:
+
+- `SymbolService` unary `SubmitOrder` / `CancelOrder`,
+- `MarketEventEnvelope` (`Trade`/`LevelChanged`/`BboChanged`),
+- `PrivateReportEnvelope` (`Ack`/`Reject`/`CancelAck`/`Fill`/`Done`),
+- supporting enums/messages (`Side`, `TimeInForce`, `OrderInfo`, reject codes).
+
+Protobuf field numbers are the versioning mechanism; breaking changes get a
+new service/package version, never silent field reuse. Proto3 unknown fields
+are ignored by clients.
+
+## Failure behavior
+
+| Failure | Command plane | Projection plane |
+| --- | --- | --- |
+| Pod mailbox full | immediate `Overloaded` for that symbol | unaffected |
+| Pod down / WAL failure | gRPC `UNAVAILABLE`; client retries with same `request_id` | other pods continue; pod recovers from checkpoint + WAL/Kafka |
+| Kafka down/lag | matching/acks continue | retries; checkpoints/trimming pause; WAL grows; client streams lag |
+| Control plane unavailable | cached routing/config used | consumers unaffected |
+| Gateway crash | sessions reconnect; no authoritative state lost | private WS reconnects and reconciles via REST |
+| Stale symbol ownership | typed `StaleEpoch` (future fencing) | stale owner cannot produce after fence |
+
+Open items: epoch fencing on command and produce paths, the `Transport`
+fallback trait extraction, and choosing between a presence-aware report router
+and per-replica fan-out consumers for private report delivery.

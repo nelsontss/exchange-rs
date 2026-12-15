@@ -21,7 +21,8 @@ crates/
   exchange-proto/    protobuf / gRPC wire contract
 apps/
   engine-pod/        hosts symbol engines around the matching engine
-docs/                system design and client API
+                     (implementation reference: apps/engine-pod/README.md)
+docs/                system design, component internals, and client API
 ```
 
 Only `engine-pod` is being built right now; the order gateway,

@@ -33,6 +33,8 @@ Read these before designing or changing behaviour:
   protocols, order path, durability, failure model, extension seams.
 - [`docs/api.md`](docs/api.md) — client-facing REST and WebSocket contract v1,
   error codes, ordering and idempotency rules.
+- [`docs/components/`](docs/components/) — extracted component internals:
+  engine pod, order gateway, control plane, market data and communication.
 - [`README.md`](README.md) — short overview and repository layout.
 
 If code and docs disagree, flag it and resolve the discrepancy rather than

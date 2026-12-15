@@ -1,6 +1,7 @@
 # exchange-rs — system design
 
-Status: draft, decisions as of 2026-12-14. Scope: the venue core (N1).
+Status: draft, decisions as of 2026-12-15. Scope: the venue core (N1).
+Detailed component internals live in [docs/components/](components/).
 
 ## 1. What this is
 
@@ -31,7 +32,7 @@ belongs in the simulator, not the venue.
 ```mermaid
 flowchart LR
     accTitle: exchange-rs architecture
-    accDescr: Clients reach an order gateway that routes by symbol to the owning engine pod. Each pod runs one actor per symbol with a local WAL and engine, sends reports back directly, and projects events asynchronously to Kafka, which feeds market data gateways, charts, archive and replay.
+    accDescr: Clients reach an order gateway that routes commands to engine pods. Each pod runs one actor per symbol with a segmented WAL, checkpoint objects in object storage, and async Kafka projectors. Kafka carries public market events, private participant reports, and WAL command frames for node-loss fallback. Market-data and order gateways consume Kafka.
 
     classDef client fill:#0f172a,stroke:#94a3b8,color:#e2e8f0
     classDef edge fill:#111827,stroke:#6b7280,color:#e5e7eb
@@ -48,12 +49,12 @@ flowchart LR
     end
 
     subgraph EDGE["Edge"]
-        OG["Order gateway<br/>auth · rate limit · validation<br/>symbol router"]
+        OG["Order gateway<br/>auth · rate limit · validation<br/>symbol router · private WS"]
         WS["Market data gateways<br/>WebSocket / SSE"]
     end
 
     subgraph CONTROL["Control plane"]
-        CP["Symbol registry · config<br/>symbol → pod map · epochs"]
+        CP["Symbol registry · config<br/>symbol → pod map · epochs/leases"]
         PRES["Client presence<br/>client → gateway connection"]
     end
 
@@ -64,8 +65,9 @@ flowchart LR
     end
 
     subgraph BUS["Kafka"]
-        EV[("market.events<br/>partition = symbol")]
-        AU[("audit.reports<br/>optional mirror")]
+        EV[("market.events<br/>public · key = symbol")]
+        PR[("private.reports<br/>key = participant:symbol")]
+        WC[("engine.wal.commands<br/>WAL frames · key = symbol")]
     end
 
     subgraph CONS["Consumers"]
@@ -85,35 +87,39 @@ flowchart LR
     OG -->|"gRPC commands<br/>HTTP/2 · mTLS · TCP or UDS"| PA
     OG --> PB
     OG --> PC
-    PA -->|"gRPC reports<br/>separate stream"| OG
-    PB -->|"gRPC reports"| OG
-    PC -->|"gRPC reports"| OG
-    OG -->|"201 ack (REST)<br/>fills (private WS)"| TRADE
+    OG -->|"201 ack (REST)<br/>private WS reports"| TRADE
     OG --> BOTS
 
-    PA -->|"protobuf events (async)"| EV
+    PR -->|"private reports"| OG
+
+    PA -->|"public protobuf events (async)"| EV
+    PA -->|"private protobuf reports (async)"| PR
+    PA -->|"WAL frames (async)"| WC
     PB --> EV
+    PB --> PR
+    PB --> WC
     PC --> EV
-    PA -.->|"audit mirror"| AU
-    PB -.-> AU
-    PC -.-> AU
+    PC --> PR
+    PC --> WC
 
     EV --> BOOK
     EV --> CHART
     EV --> ARCH
     EV --> REPLAY
-    AU --> REPLAY
+    PR -.-> REPLAY
+    WC -.->|"node-loss recovery fallback"| PA
+    WC -.->|"node-loss recovery fallback"| PB
+    WC -.->|"node-loss recovery fallback"| PC
     BOOK --> WS
     WS -->|"public WS"| MDC
 
     ARCH --> COLD
-    PA -->|"checkpoint"| OBJ
+    PA -->|"checkpoint objects"| OBJ
     PB --> OBJ
     PC --> OBJ
     OBJ -.->|"recovery"| PA
-    EV -.->|"recovery fallback"| PA
 
-    CP -.->|"watch: symbol → pod, epoch"| OG
+    CP -.->|"watch: symbol → pod, epoch, config"| OG
     CP -.->|"leases, config"| PODS
     PRES -.->|"presence lookup"| OG
     PRES -.->|"presence lookup"| PODS
@@ -121,7 +127,7 @@ flowchart LR
     class TRADE,BOTS,MDC client
     class OG,WS edge
     class PA,PB,PC pod
-    class EV,AU bus
+    class EV,PR,WC bus
     class BOOK,CHART,ARCH,REPLAY consumer
     class OBJ,COLD store
     class CP,PRES control
@@ -131,80 +137,31 @@ flowchart LR
 
 | Component | Owns | Must not |
 | --- | --- | --- |
-| Order gateway | connections, auth, rate limit, stateless validation, symbol routing | read engines, hold authoritative order state |
-| Symbol actor | its WAL, engine, sequence, order registry, checkpoint | touch another symbol's state |
-| Projector | event batches to Kafka per symbol | block the actor when Kafka is slow |
-| Snapshotter | versioned checkpoint sets in object store | mutate live state |
-| Control plane | symbol registry, symbol → pod assignment, epochs/leases | be on the order path |
-| Book builders | per-symbol L2 state for subscribers | feed anything back into matching |
-| Archive consumer | durable full history in the cold DB | be the recovery source |
+| [Order gateway](components/order-gateway.md) | client REST/private WS, auth, rate limit, stateless validation, symbol/epoch routing, private report fan-out | read engines, hold authoritative order state |
+| [Engine pod](components/engine-pod.md) | per-symbol actor threads/mailboxes, engine + order registry, segmented WAL, checkpoints/Snapshotter, WAL/Event projectors | touch another symbol's state, block the actor on Kafka or network I/O |
+| [Control plane](components/control-plane.md) | symbol registry/config, symbol→pod assignment, epochs/leases, presence | be on the order path |
+| [Market data and consumers](components/market-data.md) | book builders/public market-data WS, charts, archive, replay tools | feed anything back into matching |
 
 ## 5. Communication
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ order gateway | REST for submit/cancel/queries, private WebSocket for reports | TLS | order entry is REST; session pinned to one gateway |
-| Client ↔ market data gateway | public WebSocket | TLS | snapshots, deltas, trades; no order entry |
-| Gateway → pod | gRPC unary or bidi stream, protobuf | HTTP/2 over TCP, or Unix socket when co-located | commands only; `try_send`, returns `Overloaded` |
-| Pod → gateway | separate gRPC stream, protobuf | same connection | reports only; bounded outbound queue |
-| Control plane → gateway and pods | gRPC or HTTP watch | TCP | symbol → pod map, epoch, config; cached |
-| Pod → Kafka | Kafka protocol, protobuf payloads | TCP | market events and audit mirror; async |
-| Kafka → consumers | Kafka protocol | TCP | market data, charts, archive, replay |
+| Client ↔ order gateway | REST submit/cancel/queries + private WS reports | TLS | order entry REST; session pinned to one gateway |
+| Client ↔ market-data gateway | public WebSocket | TLS | snapshots, deltas, trades; no order entry |
+| Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, or Unix socket when co-located | commands only; `try_send`, returns `Overloaded` |
+| Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections and WAL fallback; acks=all, idempotent |
+| Kafka → order/private WS gateway | Kafka protocol, `private.reports` | TCP | private reports for live WS delivery; ACL-isolated |
+| Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | public market data, charts, archive, replay |
+| Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 
-The client-facing contract — endpoints, messages, error codes and idempotency —
-is specified in [api.md](api.md).
-
-**Why gRPC.** Tonic (0.14) gives bidirectional streaming, HTTP/2 flow
-control, deadlines, a typed schema and mTLS and tracing with little extra
-work. Its loopback overhead is on the order of the local fsync, so it does
-not dominate the ack path. Tonic supports Unix sockets through
-`connect_with_connector` when the gateway and pod share a node.
-
-**Two streams, never one.** Commands and reports have opposite backpressure
-directions. Sharing a stream means a slow gateway stalls commands for every
-symbol on the connection. The gateway opens one command stream and one report
-stream per pod.
-
-**Backpressure is per symbol, at the application level.** The pod's gRPC
-handler does a non-blocking send into the symbol's bounded mailbox and returns
-`Overloaded` for that symbol when it is full. It never awaits a full mailbox,
-so one hot symbol cannot stall the stream. The actor never awaits a network
-write: reports go into a bounded outbound queue; if the gateway is too slow,
-it is disconnected and its clients resync by query.
-
-**Ordering.** One command stream per (gateway, pod) preserves arrival order;
-the actor assigns `symbol_seq` on dequeue. A client session is pinned to one
-gateway so its own commands do not race across replicas. Cross-client order is
-arrival order.
-
-**Epoch fencing.** Every command carries the epoch the gateway believes owns
-the symbol. The pod refuses a stale epoch with a typed `StaleEpoch` rejection.
-After a symbol moves, in-flight commands fail cleanly and the client retries.
-
-**Wire contract.** A shared `exchange-proto` crate defines `Command`, `Ack`,
-`Report`, `MarketEvent` and the control-plane messages. Protobuf field numbers
-are the versioning mechanism; breaking changes get a new service version, not
-a silent field reuse. The first slice defines `exchange.v1.SymbolService` with
-unary `SubmitOrder` and `CancelOrder`; report and market-data messages are
-added as those paths are built.
-
-**Fallback if gRPC overhead matters.** The data plane sits behind a
-`Transport` trait. If measurement shows gRPC is a large fraction of the ack
-path, replace it with a length-prefixed binary frame over TCP, or over a Unix
-socket when co-located:
-
-```text
-[u32 len][u16 version][u8 op][u8 flags][u64 symbol_seq][i64 ts][payload][u32 crc32c]
-```
-
-That removes HTTP/2 framing and the tonic dependency, at the cost of owning
-reconnect, flow control, versioning and schema evolution. Do not use REST or
-JSON, per-request HTTP/1.1, Kafka or NATS on this link.
-
-**Co-location.** A central gateway tier routes across pods over TCP with
-mTLS. A sidecar gateway per pod can use a Unix socket and skip the network
-stack, at the cost of clients needing per-symbol endpoints and more
-connections.
+The client-facing contract is [api.md](api.md). Command and event paths are
+separate: synchronous gRPC command RPCs carry requests/order-info responses;
+public/private events go asynchronously to Kafka and are consumed by edge and
+projection apps. Per-symbol bounded mailboxes reject full with `Overloaded`;
+actors never await network/broker I/O; checkpoints gate trimming on projection
+acks. Transport rationale, backpressure, ordering, epoch fencing, wire
+contract and binary-fallback framing are in
+[communication.md](components/communication.md).
 
 ## 6. Order path
 
@@ -214,91 +171,85 @@ sequenceDiagram
     participant C as Client
     participant G as Order gateway
     participant A as Symbol actor
-    participant W as WAL · symbol
-    participant E as Engine
-    participant P as Projector
+    participant W as WAL segments · symbol
+    participant E as SymbolEngine
+    participant WP as WAL Projector
+    participant EP as Event Projector (shadow)
     participant K as Kafka
+    participant PG as Private WS gateway
     participant F as Market data gateway
 
     C->>G: POST /v1/orders (REST · TLS)
     Note over G: auth · validate · route by symbol
-    G->>A: command (gRPC · epoch)
+    G->>A: SubmitOrder/CancelOrder (gRPC · epoch future)
     A->>A: assign symbol_seq + ts
-    A->>W: append
+    A->>W: append batch
     W->>W: fsync
-    A->>E: apply
-    E-->>A: events (collected, held)
-    A-->>G: ack (gRPC)
-    G-->>C: 201 {order_id, status}
-    A-->>G: reports (gRPC report stream)
-    G--)C: fill / done / cancel_ack (private WS)
-    A-)P: event batch (bounded)
-    P-)K: produce (protobuf · acks=all, off the ack path)
-    K-)F: consume
-    F--)C: market data (public WS)
+    A->>E: apply command
+    E-->>A: events (synchronous collection)
+    A-->>G: accepted order info / reject (RPC response)
+    G-->>C: 201 weak order info / error
+    A-)WP: committed_seq + Notify (async)
+    WP-)K: WAL frames to engine.wal.commands (acks=all)
+    A-)EP: committed_seq + Notify (async)
+    EP->>EP: shadow engine replay + build events
+    EP-)K: market.events (public) + private.reports (private)
+    K-)PG: private.reports
+    PG--)C: fill / done / cancel_ack (private WS)
+    K-)F: market.events
+    F--)C: snapshot / delta / trade (public WS)
+    A-)OBJ: checkpoint via Snapshotter (async, gated on projections)
 ```
 
-1. Gateway authenticates, validates statelessly, and routes by symbol to the
-   pod currently holding the lease for that symbol.
-2. The symbol actor assigns `symbol_seq` and `ts`, appends to its WAL, fsyncs,
-   applies, and only then acks.
-3. The `201` is returned after apply. Reports go back to the gateway on the
-   report stream and are pushed to the client's private WebSocket; they do not
-   pass through Kafka. Fills may arrive before the `201`; clients correlate by
-   `request_id`, then by `order_id`.
-4. Events are handed to the projector asynchronously. If Kafka lags, the
-   projector falls back to replaying the WAL; the actor never blocks.
+1. Gateway authenticates, validates statelessly (including decimal tick/lot
+   conversion), and routes by symbol to the pod currently holding the symbol
+   lease/epoch.
+2. The symbol actor assigns `symbol_seq` and `ts` on dequeue, appends the
+   command batch to its segmented WAL, fsyncs, applies to the engine, and only
+   then replies. An ack means *durable and applied*, not *resting*.
+3. The REST response (`201` accepted / `200` cancel / typed rejection)
+   carries only order terms + `order_id` (weak ack), not execution state.
+   Private `ack`/`fill`/`done`/`reject` reports are projected by the Event
+   Projector to Kafka `private.reports` and consumed by the private WS
+   gateway. Fills may arrive before the `201`; clients correlate by
+   `request_id`, then `order_id`.
+4. The WAL Projector and shadow Event Projector run asynchronously per symbol
+   from committed WAL records. Kafka lag/failure retries and never blocks the
+   actor, but checkpoints and WAL trimming wait for both projectors to
+   acknowledge through the barrier; WAL grows while Kafka is behind.
+5. On node loss, recovery loads the latest checkpoint object and replays
+   Kafka WAL records after its stored position (or from sequence 1 without a
+   checkpoint); unshipped tail is the RPO. Details are in
+   [engine-pod.md](components/engine-pod.md).
 
-An ack means *durable and applied*, not *resting*.
+## 7. Component internals
 
-## 7. Pod internals
+Component details are split out so this document stays an architecture
+overview:
 
-```mermaid
-flowchart TB
-    subgraph POD["Engine pod (symbols S1 … S200)"]
-        INGRESS["gRPC command server<br/>try_send · never awaits"]
-        ROUTER["Per-symbol mailboxes<br/>bounded"]
-        subgraph ACTOR["Symbol actor — one thread per symbol"]
-            SEQ["assign symbol_seq + ts"]
-            WAL[("WAL · symbol<br/>append + fsync")]
-            ENG["Engine · symbol<br/>in-memory book"]
-            REP["Report emitter"]
-            PROJ["Event projector"]
-            CPK[("Checkpoint · symbol")]
-        end
-        OBJ[("Object store")]
-    end
-
-    INGRESS -->|"command"| ROUTER
-    ROUTER --> SEQ
-    SEQ --> WAL
-    WAL -->|"durable"| ENG
-    ENG --> REP
-    ENG -->|"bounded batch"| PROJ
-    ENG -.-> CPK
-    CPK --> OBJ
-    REP -->|"gRPC report stream"| GW["Order gateway"]
-    PROJ -->|"protobuf · async"| K[("Kafka partition · symbol")]
-    WAL -.->|"replay tail"| ENG
-    OBJ -.->|"restore"| ENG
-```
-
-- One OS thread per symbol; the fsync blocks that symbol only.
-- The WAL is short-lived: it covers the unshipped tail plus the checkpoint
-  interval, then it is trimmed.
-- The checkpoint holds the engine `Checkpoint`, the order registry (participant,
-  request id, idempotency outcomes), `last_symbol_seq` and the last shipped
-  Kafka offset.
-- A full mailbox returns `Overloaded` for that symbol only.
+- [Engine pod](components/engine-pod.md) — per-symbol OS actor/mailbox,
+  group-commit WAL segments, checkpoint v3 + async Snapshotter, WAL/Event
+  projectors, `matching-engine-rs` 0.2 synchronous collection, `SymbolService`,
+  fallback recovery, error taxonomy.
+- [Order gateway](components/order-gateway.md) — REST/private WS edge, auth,
+  validation/routing, response mapping, private-report consumer/routing,
+  reconciliation.
+- [Control plane](components/control-plane.md) — symbol registry/config,
+  symbol→pod assignment, epochs/leases, presence.
+- [Market data and consumers](components/market-data.md) — `market.events`
+  schema, book builders/public WS, archive/charts/replay, retention.
+- [Communication internals](components/communication.md) — protocols, gRPC
+  transport rationale/fallback, backpressure, ordering, wire contract.
 
 ## 8. Ordering
 
-| Sequence | Scope | Meaning |
+| Sequence / id | Scope | Meaning |
 | --- | --- | --- |
-| `symbol_seq` | contiguous per symbol | causality and WAL position |
-| `client_seq` | contiguous per (client, symbol) | report delivery; gaps mean loss |
-| Kafka offset | per partition | market-data resume point |
-| `command_id` | client-supplied or generated | idempotency and ack/report correlation |
+| `symbol_seq` | contiguous per symbol | WAL position and causality (`command_seq` on projected events) |
+| public `offset` | contiguous per symbol | public market-data record order (`last_public_offset` in checkpoints) |
+| `client_seq` | future contiguous per (participant, symbol) | private report delivery ordering; currently deterministic `event_id`/`fill_id` |
+| Kafka offset | per partition | transport resume position; Kafka positions for checkpoints in `KafkaPosition` |
+| `request_id` / `order_id` | client key / venue id | idempotency key (future dedupe table) and ack/report correlation |
 
 There is no venue-wide order. Symbols are independent, and cross-symbol audit
 merges by `(ts, pod, symbol_seq)`.
@@ -306,68 +257,66 @@ merges by `(ts, pod, symbol_seq)`.
 ## 9. Durability and recovery
 
 - **WAL record**: version, length, CRC, `symbol_seq`, `ts`, participant,
-  `request_id`, operation, payload.
-- **Group commit** inside the symbol: drain the mailbox, append the batch, one
-  `fdatasync`, apply, ack.
+  `request_id`, operation, payload. Only business commands are logged.
+- **Group commit** inside the symbol: drain up to 256 mailbox commands, append
+  a batch to the active WAL segment, one `sync_data`, apply, reply.
 - **Ack after fsync and apply.** Never before.
-- **Checkpoint** per symbol at a barrier in that actor: engine state, registry,
-  sequence, shipped offset. Written atomically and pushed to object storage.
-- **Recovery**: claim the symbol lease with a new epoch, load the newest
-  checkpoint, replay the local WAL tail, resume. First slice: per-symbol WALs
-  are segmented; at a checkpoint barrier the actor rotates the segment and
-  hands an immutable state snapshot to an in-process async Snapshotter, which
-  uploads a versioned, CRC-checked checkpoint object containing engine state,
-  order registry, `last_symbol_seq` and the Kafka position `{topic, partition,
-  offset}` of that sequence when Kafka is enabled. A per-symbol Projector
-  ships committed WAL frames through a shared pod-level `rdkafka` producer to
-  an internal command topic (`engine.wal.commands`, key = symbol, value =
-  WAL frame); this is separate from the future `market.events` projection.
-  Checkpoints/segment deletion are gated on Kafka shipping through the barrier;
-  Kafka lag pauses trimming and grows the WAL without affecting matching.
-  Kafka is at-least-once across restarts, so recovery skips duplicate
-  `symbol_seq` values and requires contiguous records. On node loss, a pod
-  with missing local WAL storage loads the checkpoint object and replays
-  Kafka records after the stored position to the committed end, then
-  materializes that tail into fresh local WAL before serving; unshipped
-  commands are the node-loss RPO.
-- **Kafka fallback**: if the local WAL is lost with the node, rebuild to the
-  last shipped offset from the event stream. The gap between the last shipped
-  offset and the crash is the RPO.
+- **Checkpoint** per symbol at an actor barrier (format v3): engine state,
+  order registry, `last_symbol_seq`, `last_public_offset`, and the Kafka
+  position `{topic, partition, offset}` of the checkpointed sequence. The actor
+  rotates the WAL segment and hands an immutable snapshot to the async
+  Snapshotter, which atomically PUTs a versioned/CRC-checked object to the
+  object store without blocking the actor.
+- **Trimming is projection-aware**: checkpoints/trim require both WAL and
+  Event Projectors to acknowledge through the barrier; Kafka lag pauses
+  trimming and grows WAL. Details: [engine-pod.md](components/engine-pod.md).
+- **Local recovery**: load the newest checkpoint, replay local WAL records
+  after `last_symbol_seq`, truncate torn tail, refuse corruption/gaps.
+- **Node-loss fallback**: when local WAL storage is missing and Kafka is
+  configured, load the checkpoint and replay Kafka WAL records after the
+  stored position (or from sequence 1 without a checkpoint) to the committed
+  high watermark, then materialize the tail into fresh local WAL. Retention
+  gaps/partition mismatch/corruption refuse startup. RPO is the unshipped tail.
 
 Crash windows:
 
 | Crash point | Acked? | Result |
 | --- | --- | --- |
 | before fsync | no | nothing durable; retry is a new attempt |
-| after fsync, before apply | no | replay applies it; retry deduped |
-| after apply, before ack | no | replay reproduces it; retry deduped |
+| after fsync, before apply | no | replay applies it; retry reuses `request_id` (dedupe table future) |
+| after apply, before ack | no | replay reproduces it; retry reuses `request_id` (dedupe table future) |
 | after ack | yes | durable on local disk; async-shipped later |
-| during checkpoint write | no | previous checkpoint survives |
+| during checkpoint upload | yes | old checkpoint + all WAL segments recover |
+| after checkpoint durable, before trim | yes | new checkpoint covers; old segments skipped |
 | torn WAL tail | no | truncate to last valid CRC; unacked by construction |
+| corrupt checkpoint object | no | refuse startup for that symbol |
 
-RPO on node loss equals the projector lag, unless you add synchronous
-replication and pay milliseconds. That is the explicit trade.
+RPO on node loss equals the unshipped tail after the last durable checkpoint /
+Kafka acknowledgement, unless synchronous replication is added and paid for.
+That is the explicit trade.
 
 ## 10. Market data and reports
 
-- **Market data** goes to `market.events`, partition key = symbol. It carries
-  lifecycle events (`Accepted`, `Fill`, `Rested`, `Done`) and aggregate deltas
-  (`LevelChanged`, `BboChanged`).
+- **Market data** goes to `market.events`, partition key = symbol. The current
+  public schema carries public-safe `Trade` (from `Fill`), `LevelChanged` and
+  `BboChanged` records with a contiguous per-symbol public `offset` and
+  `command_seq`/`ts`; public events contain no participant, request, or order
+  ids. See [market-data.md](components/market-data.md).
 - **Book builders** consume a partition from a snapshot offset, apply deltas,
   serve snapshot + delta to WebSocket clients, and detect gaps by offset.
-- **Reports** (`ack`, `fill`, `done`, `rejected`) are projected by each
-  symbol's shadow Event Projector to Kafka `private.reports` (keyed by
-  participant + symbol), ordered per `(participant, symbol)`, with
-  deterministic event ids; the WS gateway/report router consumes them for the
-  client's private WebSocket. Public-safe `Trade`/`LevelChanged`/`BboChanged`
-  events go to `market.events` with a contiguous per-symbol public offset.
-  Reports/events are at-least-once and deduped by event id/offset; the live
-  WebSocket is still live-only and clients reconcile missed reports through
-  the REST queries in [api.md](api.md).
-- **Rejects** are logged in the local WAL and mirrored for audit, even though
-  the engine emits no event for them.
-- **Archive** consumes `market.events` (and the audit mirror) into the cold DB.
-  It is idempotent and commits offsets after the DB write.
+- **Reports** (`ack`, `reject`, `fill`, `done`, `cancel_ack`) are projected by
+  each symbol's shadow Event Projector to Kafka `private.reports` (key =
+  `participant:symbol`, ordered per participant/symbol, deterministic event
+  ids); the order/private WS gateway or report router consumes them for the
+  client's private WebSocket. Reports/events are at-least-once and deduped by
+  event id/offset; the live WebSocket is live-only and clients reconcile missed
+  reports through REST queries in [api.md](api.md).
+- **Rejects** are logged in the local WAL before apply; engine-level rejections
+  are projected as private `Reject` reports to `private.reports` and produce no
+  public event.
+- **Archive** consumes `market.events` (and optionally `private.reports` under
+  ACL) into the cold DB. It is idempotent and commits offsets after the DB
+  write.
 - **Charts** aggregate trades downstream. The venue does not compute candles.
 
 Kafka retention must cover the checkpoint interval plus the maximum tolerated
@@ -379,8 +328,10 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
 | --- | --- |
 | Client disconnect | private stream is live-only; reconnect and reconcile via REST |
 | Slow market-data consumer | bounded queue; disconnect with `1013`, client resubscribes for a snapshot |
-| Kafka down or lagging | matching continues; market data lags; WAL grows; alert |
-| Kafka event loss | archive gap; recovery falls back to the local WAL |
+| Kafka down or lagging | matching continues; WAL projectors/event projectors retry; checkpoints/trimming pause; WAL grows; alert |
+| Fatal projection error (WAL read/sequence/metadata) | logged via `tracing`; projection stops, checkpoints/trimming pause, matching continues |
+| Checkpoint upload failure | fail-stop that symbol; all WAL segments remain; old checkpoint survives |
+| Kafka event/WAL loss and local WAL intact | local checkpoint + WAL recovery; Kafka projection re-ships/duplicates deduped |
 | Symbol actor panic | fail-stop that symbol; replay from checkpoint + WAL |
 | Pod crash | restart, restore checkpoints, replay tails |
 | Node loss | local WAL lost; recover from checkpoint + Kafka to the shipped offset |
@@ -398,17 +349,26 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
   number: a few hours is enough for recovery, days are for replay.
 - Event volume in Kafka is O(fills), not O(commands): a 1,000-level sweep emits
   thousands of records. Archive and retention budgets must use that number.
+- Event Projector replays each committed command through a shadow engine and
+  collects all events synchronously via `matching-engine-rs` 0.2 (no broadcast
+  ring capacity limit). Memory/CPU are proportional to per-command event count
+  plus the one in-flight batch; it never blocks the matching actor.
 
 ## 13. Extension seams
 
 - `Transport` — gRPC over HTTP/2 (TCP or Unix socket) now; binary framing behind
   the same trait if measurement asks for it.
-- `LogStore` — per-symbol WAL implementation, memory-backed for tests.
-- `Projector` — Kafka now, another bus later.
-- `Clock` — injected; stub for replay.
-- `SymbolConfig` — tick, lot, max size, price band.
+- `LogStore` — per-symbol segmented WAL implementation, test mocks; single
+  writer owned by the actor.
+- `CheckpointStore` — object_store implementation (S3-compatible or local URL);
+  test mocks.
+- `WalPublisher` / `EventPublisher` / `KafkaWalSource` — Kafka adapters behind
+  traits, test fake/`rdkafka` MockCluster.
+- `Clock` — injected; stub for replay/tests.
+- `SymbolConfig` — tick, lot, max size, price band (future).
 - `CommandFilter` — future accounts, balances and risk.
-- `SnapshotStore` — object store now, anything later.
+- `matching-engine-rs` 0.2 synchronous collection (`submit_with_events`/
+  `submit_to`) is the event-source seam used by the Event Projector.
 
 ## 14. Deliberately not designed
 
@@ -421,7 +381,12 @@ stop orders.
 
 - One actor, one WAL per symbol; no symbol waits for another.
 - Kafka is a projection; the local WAL is the durability boundary.
-- Reports are direct; market data is eventual.
+- Both public market events and private reports are Kafka projections, while
+  checkpoints wait for WAL and event projection acknowledgements before
+  trimming history.
+- Event Projector uses a shadow `SymbolEngine` replay and synchronous
+  `matching-engine-rs` collection so it never blocks matching and never loses
+  events to a broadcast ring; the cost is duplicated matching CPU/memory.
 - Admin actions are commands, so halt, resume and config changes replay.
 - Fail-stop per symbol, never best-effort recovery.
 - Mock liquidity is a participant, not a venue mode.
