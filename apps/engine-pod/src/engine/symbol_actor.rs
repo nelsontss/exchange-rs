@@ -2,7 +2,7 @@
 //! handoff and optional Kafka Projector.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -93,10 +93,24 @@ pub(crate) fn replay_records<E: SymbolCommands>(
 /// A handle for sending commands to one symbol actor.
 pub(crate) struct SymbolHandle {
     sender: Option<Sender<ActorCommand>>,
+    stopped: Arc<AtomicBool>,
     _thread: Option<JoinHandle<()>>,
     _snapshotter: Option<tokio::task::JoinHandle<()>>,
     _projector: Option<tokio::task::JoinHandle<()>>,
     _event_projector: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Fails pending queued commands when the actor exits or panics.
+struct MailboxDrain {
+    receiver: Receiver<ActorCommand>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for MailboxDrain {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        while self.receiver.try_recv().is_ok() {}
+    }
 }
 
 impl SymbolHandle {
@@ -173,14 +187,20 @@ impl SymbolHandle {
         let require_event_shipped = event_projector_task.is_some();
 
         let (sender, receiver) = crossbeam_channel::bounded(mailbox_capacity);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let actor_stopped = stopped.clone();
         let thread_name = format!("symbol-{symbol}");
         let thread = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                let mailbox = MailboxDrain {
+                    receiver,
+                    stopped: actor_stopped,
+                };
                 run_actor(
                     engine,
                     store,
-                    receiver,
+                    &mailbox.receiver,
                     control_rx,
                     jobs_tx,
                     clock,
@@ -201,6 +221,7 @@ impl SymbolHandle {
             .expect("spawn symbol actor thread");
         Self {
             sender: Some(sender),
+            stopped,
             _thread: Some(thread),
             _snapshotter: Some(snapshotter),
             _projector: projector_task,
@@ -214,6 +235,7 @@ impl SymbolHandle {
     ) -> Result<oneshot::Receiver<Result<SubmitAck, CommandError>>, CommandError> {
         let (reply, receiver) = oneshot::channel();
         self.send(ActorCommand::Submit(order, reply))?;
+        self.ensure_running()?;
         Ok(receiver)
     }
 
@@ -223,10 +245,20 @@ impl SymbolHandle {
     ) -> Result<oneshot::Receiver<Result<CancelAck, CommandError>>, CommandError> {
         let (reply, receiver) = oneshot::channel();
         self.send(ActorCommand::Cancel(cancel, reply))?;
+        self.ensure_running()?;
         Ok(receiver)
     }
 
+    fn ensure_running(&self) -> Result<(), CommandError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            Err(CommandError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+
     fn send(&self, command: ActorCommand) -> Result<(), CommandError> {
+        self.ensure_running()?;
         let sender = self.sender.as_ref().expect("handle is live");
         match sender.try_send(command) {
             Ok(()) => Ok(()),
@@ -376,7 +408,7 @@ fn maybe_trigger_checkpoint<E: SymbolCommands>(
 fn run_actor<E: SymbolCommands>(
     mut engine: E,
     mut store: Box<dyn LogStore>,
-    receiver: Receiver<ActorCommand>,
+    receiver: &Receiver<ActorCommand>,
     control: Receiver<ActorControl>,
     jobs: mpsc::Sender<Checkpoint>,
     clock: Arc<dyn Clock>,

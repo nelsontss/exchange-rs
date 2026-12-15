@@ -359,7 +359,9 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
     );
 }
 
-struct FailingCheckpointStore;
+struct FailingCheckpointStore {
+    failed: Mutex<Option<oneshot::Sender<()>>>,
+}
 
 #[async_trait]
 impl CheckpointStore for FailingCheckpointStore {
@@ -368,6 +370,9 @@ impl CheckpointStore for FailingCheckpointStore {
     }
 
     async fn store(&self, _bytes: Vec<u8>) -> Result<(), CheckpointError> {
+        if let Some(failed) = self.failed.lock().expect("failed lock").take() {
+            let _ = failed.send(());
+        }
         Err(CheckpointError::Storage(
             "simulated upload failure".to_string(),
         ))
@@ -391,12 +396,15 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         trims: trims.clone(),
         fail_sync: false,
     };
+    let (failed_tx, failed_rx) = oneshot::channel();
     let handle = SymbolHandle::spawn(
         &Symbol::from("BTC-USD"),
         8,
         engine,
         Box::new(store),
-        Arc::new(FailingCheckpointStore),
+        Arc::new(FailingCheckpointStore {
+            failed: Mutex::new(Some(failed_tx)),
+        }),
         Arc::new(SystemClock),
         1,
         0,
@@ -407,6 +415,10 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");
     first.await.expect("reply").expect("ack");
+    timeout(Duration::from_secs(2), failed_rx)
+        .await
+        .expect("checkpoint upload attempted")
+        .expect("failed signal");
 
     timeout(Duration::from_secs(2), async {
         loop {
@@ -424,4 +436,71 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
     .await
     .expect("symbol stops after failed checkpoint");
     assert!(trims.lock().expect("trims lock").is_empty());
+}
+
+struct FailingGatedStore {
+    entered: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+}
+
+impl LogStore for FailingGatedStore {
+    fn append(&mut self, _records: &[WalRecord]) -> Result<(), WalError> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), WalError> {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.take() {
+            let _ = release.blocking_recv();
+        }
+        Err(WalError::Corrupt("simulated fsync failure".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn queued_commands_fail_without_acking_on_wal_sync_failure() {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let store = FailingGatedStore {
+        entered: Some(entered_tx),
+        release: Some(release_rx),
+    };
+    let handle = SymbolHandle::spawn(
+        &Symbol::from("BTC-USD"),
+        8,
+        SymbolEngine::new(Symbol::from("BTC-USD")),
+        Box::new(store),
+        Arc::new(NoopCheckpointStore),
+        Arc::new(SystemClock),
+        u64::MAX,
+        0,
+        0,
+        None,
+        None,
+    );
+
+    let first = handle.try_submit(order("req-1")).expect("enqueue first");
+    timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("first sync starts")
+        .expect("entered signal");
+    let second = handle.try_submit(order("req-2")).expect("enqueue second");
+    release_tx.send(()).expect("release first sync");
+
+    assert!(
+        timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first resolves")
+            .is_err(),
+        "failed sync must not ack"
+    );
+    assert!(
+        timeout(Duration::from_secs(2), second)
+            .await
+            .expect("queued command resolves")
+            .is_err(),
+        "queued command fails when symbol stops"
+    );
 }
