@@ -1,7 +1,10 @@
 # Order gateway — architectural internals
 
-Status: designed, not yet implemented. Client-facing contract:
-[../api.md](../api.md). This document covers the gateway's runtime
+Status: basic REST scaffold implemented in `apps/order-gateway` (`POST
+/v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`). OAuth,
+control-plane symbol/placement cache, pod selection/epochs, private WS/report
+routing, query endpoints, idempotency and rate limits are future work. Client
+contract: [../api.md](../api.md). This document covers the gateway's runtime
 architecture, boundaries and event/report topology.
 
 ## Role and boundary
@@ -57,6 +60,19 @@ sequenceDiagram
     G--)W: push report JSON
     W--)C: fill/done/cancel_ack (live-only)
 ```
+
+### Current scaffold seams
+
+Until the control plane exists, the implemented gateway uses explicitly
+temporary boundaries:
+
+- one `ORDER_GATEWAY_POD_URL` target (no symbol→pod selection or epochs),
+- `X-Participant-Id` header or `ORDER_GATEWAY_DEV_PARTICIPANT` fallback instead
+  of OAuth,
+- `ORDER_GATEWAY_SYMBOLS=SYMBOL:TICK:LOT,...` for decimal conversion instead of
+  a watched symbol registry,
+- cancel requests carry `symbol` in the body because pod order ids are
+  per-symbol.
 
 ### Validation and normalization boundary
 
@@ -143,10 +159,12 @@ then `order_id`.
 ## Non-goals and open items
 
 - No engine reads, no authoritative order book/order sequencing, no WAL.
-- Not yet implemented: gateway binary, REST/private WS handlers, auth token
-  format/provider, presence service and report-router routing choice,
-  pod query endpoints for reconciliation, request-id idempotency storage and
-  epoch fencing.
+- Implemented: REST submit/cancel/health scaffold, decimal tick/lot conversion
+  with temporary symbol config, dev participant seam, pod outcome/error
+  mapping, lazy gRPC channel.
+- Not yet implemented: OAuth token format/provider, control-plane symbol/place
+  watch, pod/symbol routing, REST query endpoints, private WS/report-router
+  consumption, request-id idempotency storage, rate limits, epoch fencing.
 - Private WS may be a separate app consuming `private.reports`; the routing
   architecture above is independent of whether it shares the REST gateway
   process.

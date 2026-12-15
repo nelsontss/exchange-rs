@@ -51,10 +51,12 @@ crates/               reusable library crates
   exchange-proto/     protobuf / gRPC wire contract shared across apps
 apps/                 deployable binaries (one process per app)
   engine-pod/         symbol actors with WAL around the matching engine + gRPC service
+  order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
 docs/                 system design and client API
 ```
 
-Current state: `exchange-domain`, `exchange-proto` and `engine-pod` exist.
+Current state: `exchange-domain`, `exchange-proto`, `engine-pod` and
+`order-gateway` exist.
 `engine-pod` has a transport-free `Pod` that routes each symbol to its own
 actor thread and bounded mailbox; each actor exclusively owns a `SymbolEngine`
 (matching engine + order registry) and a segmented per-symbol WAL. Commands
@@ -86,9 +88,13 @@ not stop matching. Operational/projection errors are never written to the WAL;
 WAL records contain business commands only. The gRPC
 `SymbolService` adapter exposes unary `SubmitOrder`/`CancelOrder`, uses
 non-blocking mailbox `try_send`, and returns `Overloaded` when a symbol's
-mailbox is full. Idempotency table, presence-based private report routing/WS
-gateway, and epoch fencing are still future work. New apps and crates should be
-added only when their first slice is actually being built.
+mailbox is full. `order-gateway` is a basic REST scaffold (`POST /v1/orders`,
+`POST /v1/orders/{order_id}/cancel` with `symbol` in the body, `GET
+/v1/health`) targeting one pod URL, with temporary dev participant/header and
+symbol tick/lot config, decimal-string conversion and pod error mapping.
+Idempotency table, OAuth/pod selection, presence-based private report
+routing/WS gateway, and epoch fencing are still future work. New apps and
+crates should be added only when their first slice is actually being built.
 
 ## Conventions
 
@@ -114,6 +120,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p engine-pod
 ./scripts/dev.sh up          # local Kafka + S3 + Kafka UI + pod (Docker required)
+./scripts/dev.sh gateway     # local order-gateway REST scaffold
 ```
 
 Local dev details are in [`docs/local-dev.md`](docs/local-dev.md). gRPC

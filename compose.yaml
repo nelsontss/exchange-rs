@@ -109,7 +109,7 @@ services:
       dockerfile: apps/engine-pod/Dockerfile
     profiles: ["app"]
     env_file:
-      - dev/engine-pod.env
+      - apps/engine-pod/dev.env
     environment:
       ENGINE_POD_ADDR: 0.0.0.0:50051
       ENGINE_POD_DATA_DIR: /var/lib/engine-pod/data

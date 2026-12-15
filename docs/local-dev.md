@@ -21,6 +21,7 @@ WebSocket consumers are future apps.
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
+| `order-gateway` | `cargo run -p order-gateway` via `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
 idempotent producer, topic retention/fallback) and the S3 API through
@@ -42,11 +43,49 @@ Other lifecycle commands:
 ```sh
 ./scripts/dev.sh deps-up    # Kafka, S3, Kafka UI, topics/bucket only
 ./scripts/dev.sh pod        # pod via Cargo against running dependencies
+./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
 ./scripts/dev.sh reset      # stop containers and wipe .dev + Kafka/S3 volumes
 ```
+
+## REST order gateway
+
+In another terminal, run the gateway against the local pod:
+
+```sh
+./scripts/dev.sh gateway
+```
+
+Then submit/cancel with `curl`:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8081/v1/orders \
+  -H 'content-type: application/json' \
+  -H 'x-participant-id: acct-1' \
+  -d '{
+    "request_id": "req-001",
+    "symbol": "BTC-USD",
+    "side": "buy",
+    "price": "100.50",
+    "quantity": "1.5"
+  }'
+
+curl -sS -X POST http://127.0.0.1:8081/v1/orders/1/cancel \
+  -H 'content-type: application/json' \
+  -H 'x-participant-id: acct-1' \
+  -d '{"request_id":"req-002","symbol":"BTC-USD"}'
+
+curl -sS http://127.0.0.1:8081/v1/health
+```
+
+For now there is no OAuth: `x-participant-id` selects the participant, falling
+back to `ORDER_GATEWAY_DEV_PARTICIPANT=dev`. Symbol tick/lot metadata is
+temporary config in `apps/order-gateway/dev.env`; pod selection is a single
+`ORDER_GATEWAY_POD_URL`. Cancel requests include `symbol` because order ids are
+assigned per symbol. Successful submit/cancel responses contain order terms and
+omit timestamps in this slice.
 
 ## What you can inspect
 
@@ -99,9 +138,11 @@ malformed wire input is gRPC `INVALID_ARGUMENT`; a stopped/WAL-failed symbol is
 
 ## Configuration
 
-Shared pod defaults live in [`dev/engine-pod.env`](../dev/engine-pod.env) and
-are loaded by Compose's `engine-pod` service and by `scripts/dev.sh pod`.
-Caller environment variables override them.
+Shared pod defaults live in
+[`apps/engine-pod/dev.env`](../apps/engine-pod/dev.env) and are loaded by
+Compose's `engine-pod` service and by `scripts/dev.sh pod`. Gateway defaults
+live in [`apps/order-gateway/dev.env`](../apps/order-gateway/dev.env) and are
+loaded by `scripts/dev.sh gateway`. Caller environment variables override them.
 
 Host-run pod defaults applied by `scripts/dev.sh`:
 

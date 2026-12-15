@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-ENV_FILE="$ROOT/dev/engine-pod.env"
+ENV_FILE="$ROOT/apps/engine-pod/dev.env"
+GATEWAY_ENV_FILE="$ROOT/apps/order-gateway/dev.env"
 
 usage() {
   cat <<'EOF'
@@ -14,6 +15,7 @@ Commands:
   up          Start Kafka/S3/Kafka UI, initialize topics/bucket, run engine-pod in foreground
   deps-up     Start dependencies and initialize topics/bucket
   pod         Run engine-pod via Cargo against local dependencies
+  gateway     Run order-gateway via Cargo against the local pod
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
@@ -25,6 +27,11 @@ Host engine-pod defaults:
   ENGINE_POD_CHECKPOINT_URL=s3://exchange-checkpoints/engine-pod
   ENGINE_POD_KAFKA_BROKERS=127.0.0.1:9092
   AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566
+
+Host order-gateway defaults:
+  ORDER_GATEWAY_ADDR=127.0.0.1:8081
+  ORDER_GATEWAY_POD_URL=http://127.0.0.1:50051
+  ORDER_GATEWAY_SYMBOLS=BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001
 EOF
 }
 
@@ -40,6 +47,7 @@ require_docker() {
 }
 
 load_env_defaults() {
+  local file="$1"
   while IFS='=' read -r key value; do
     case "$key" in
       ''|\#*) continue ;;
@@ -47,17 +55,25 @@ load_env_defaults() {
     if ! printenv "$key" >/dev/null 2>&1; then
       export "$key=$value"
     fi
-  done < "$ENV_FILE"
+  done < "$file"
 }
 
 configure_host_pod_env() {
-  load_env_defaults
+  load_env_defaults "$ENV_FILE"
   export ENGINE_POD_ADDR="${ENGINE_POD_ADDR:-127.0.0.1:50051}"
   export ENGINE_POD_DATA_DIR="${ENGINE_POD_DATA_DIR:-$ROOT/.dev/engine-pod/data}"
   export ENGINE_POD_CHECKPOINT_URL="${ENGINE_POD_CHECKPOINT_URL:-s3://exchange-checkpoints/engine-pod}"
   export ENGINE_POD_KAFKA_BROKERS="${ENGINE_POD_KAFKA_BROKERS:-127.0.0.1:9092}"
   export AWS_ENDPOINT_URL_S3="${AWS_ENDPOINT_URL_S3:-http://127.0.0.1:4566}"
   export AWS_ALLOW_HTTP="${AWS_ALLOW_HTTP:-true}"
+}
+
+configure_gateway_env() {
+  load_env_defaults "$GATEWAY_ENV_FILE"
+  export ORDER_GATEWAY_ADDR="${ORDER_GATEWAY_ADDR:-127.0.0.1:8081}"
+  export ORDER_GATEWAY_POD_URL="${ORDER_GATEWAY_POD_URL:-http://127.0.0.1:50051}"
+  export ORDER_GATEWAY_DEV_PARTICIPANT="${ORDER_GATEWAY_DEV_PARTICIPANT:-dev}"
+  export ORDER_GATEWAY_SYMBOLS="${ORDER_GATEWAY_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 
 deps_up() {
@@ -101,6 +117,10 @@ case "$command" in
   pod)
     configure_host_pod_env
     exec cargo run -p engine-pod
+    ;;
+  gateway)
+    configure_gateway_env
+    exec cargo run -p order-gateway
     ;;
   topics)
     require_docker

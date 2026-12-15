@@ -72,7 +72,9 @@ on `order_not_active`.
 | 422 | `quantity_overflow` | level total would overflow the quantity type |
 | 422 | `id_exhausted` | no order ids remain |
 | 429 | `rate_limited` | slow down; see `Retry-After` |
+| 500 | `internal_error` | unexpected gateway failure |
 | 503 | `overloaded` | this symbol's mailbox is full; retry |
+| 503 | `service_unavailable` | engine pod unavailable; retry with the same `request_id` |
 | 503 | `stale_epoch` | symbol moved to another pod; retry |
 | 504 | `timeout` | outcome unknown; retry with the same `request_id` |
 
@@ -137,10 +139,8 @@ Response `201 Created`:
     "side": "buy",
     "price": "100.50",
     "quantity": "1.5",
-    "time_in_force": "gtc",
-    "created_at": "2026-12-14T12:00:00.123456Z"
-  },
-  "ts": "2026-12-14T12:00:00.123456Z"
+    "time_in_force": "gtc"
+  }
 }
 ```
 
@@ -159,8 +159,10 @@ with the same `request_id` and the original response is returned.
 `POST /v1/orders/{order_id}/cancel` (scope `trade`).
 
 ```json
-{ "request_id": "req-002" }
+{ "request_id": "req-002", "symbol": "BTC-USD" }
 ```
+
+`symbol` is required because order ids are assigned per symbol.
 
 Response `200 OK`:
 
@@ -173,10 +175,8 @@ Response `200 OK`:
     "side": "buy",
     "price": "100.50",
     "quantity": "1.5",
-    "time_in_force": "gtc",
-    "created_at": "2026-12-14T12:00:00.123456Z"
-  },
-  "ts": "2026-12-14T12:00:02.000000Z"
+    "time_in_force": "gtc"
+  }
 }
 ```
 

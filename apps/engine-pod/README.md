@@ -7,8 +7,9 @@ client-facing behavior is in [../../docs/api.md](../../docs/api.md).
 
 Status: implemented command handling, WAL, checkpoints, Kafka event/report
 projection and WAL-fallback recovery; private-report routing/WS and epoch
-fencing are future work. For the local Kafka/S3 dev stack and dev gRPC client,
-see [../../docs/local-dev.md](../../docs/local-dev.md).
+fencing are future work. For the local Kafka/S3 dev stack and direct gRPC
+interaction, see [../../docs/local-dev.md](../../docs/local-dev.md); local pod
+env defaults live in [`dev.env`](dev.env).
 
 ## Process layout
 
