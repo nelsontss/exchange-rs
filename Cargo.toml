@@ -15,6 +15,7 @@ crc32fast = "1"
 crossbeam-channel = "0.5"
 exchange-domain = { path = "crates/exchange-domain" }
 exchange-proto = { path = "crates/exchange-proto" }
+fred = { version = "10", default-features = false, features = ["i-scripts", "sha-1", "enable-rustls"] }
 futures-util = "0.3"
 matching-engine-rs = "0.2.0"
 object_store = { version = "0.14", features = ["aws"] }
@@ -32,6 +33,7 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tonic-reflection = "0.14"
 tower = { version = "0.5", features = ["util"] }
+tower-rate-limit-fred = { version = "2", features = ["tracing"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 

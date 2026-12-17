@@ -13,9 +13,9 @@ usage() {
 Usage: ./scripts/e2e.sh
 
 Runs the full-stack E2E scenario against real engine-pod + order-gateway
-binaries and Docker Compose Kafka/S3 services. Uses an isolated Compose
+binaries and Docker Compose Kafka/S3/Redis services. Uses an isolated Compose
 project and resets the E2E data directory on each run. Requires ports
-9092, 4566 and the test pod/gateway ports to be free.
+9092, 4566, 6379 and the test pod/gateway ports to be free.
 EOF
 }
 
@@ -54,8 +54,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Starting Kafka and S3 for E2E..."
-compose up -d --wait kafka s3
+echo "Starting Kafka, S3 and Redis for E2E..."
+compose up -d --wait kafka s3 redis
 compose run --rm --no-deps kafka-init
 compose run --rm --no-deps s3-init
 
@@ -66,6 +66,7 @@ export E2E_BIN_DIR="$ROOT/target/debug"
 export E2E_WORK_DIR="$WORK_DIR"
 export E2E_KAFKA_BROKERS="${E2E_KAFKA_BROKERS:-127.0.0.1:9092}"
 export E2E_S3_ENDPOINT="${E2E_S3_ENDPOINT:-http://127.0.0.1:4566}"
+export E2E_REDIS_URL="${E2E_REDIS_URL:-redis://127.0.0.1:6379}"
 export E2E_POD_ADDR="${E2E_POD_ADDR:-127.0.0.1:50061}"
 export E2E_GATEWAY_ADDR="${E2E_GATEWAY_ADDR:-127.0.0.1:18081}"
 

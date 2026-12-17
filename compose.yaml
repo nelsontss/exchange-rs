@@ -91,6 +91,17 @@ services:
         aws --endpoint-url=http://s3:4566 s3api create-bucket --bucket exchange-checkpoints >/dev/null 2>&1 || true
         aws --endpoint-url=http://s3:4566 s3api list-buckets --query 'Buckets[].Name' --output text
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
   kafka-ui:
     image: provectuslabs/kafka-ui:v0.7.2
     ports:

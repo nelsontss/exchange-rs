@@ -1,8 +1,8 @@
 # Local development
 
-Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store and
-Kafka UI. Interaction is direct gRPC for now; the order gateway/REST API and
-WebSocket consumers are future apps.
+Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store,
+Redis for gateway rate limits, and Kafka UI. Interaction is direct gRPC, or
+REST through the order-gateway scaffold; WebSocket consumers are future apps.
 
 ## Prerequisites
 
@@ -19,6 +19,7 @@ WebSocket consumers are future apps.
 | `kafka-init` | `apache/kafka:3.9.0` | — | one-shot topic creation with `cleanup.policy=delete` |
 | `s3` | `localstack/localstack:4.4` | `http://127.0.0.1:4566` | S3-compatible checkpoint objects |
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
+| `redis` | `redis:7-alpine` | `127.0.0.1:6379` | shared gateway rate-limit store (GCRA/Lua) |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
 | `order-gateway` | `cargo run -p order-gateway` via `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
@@ -41,7 +42,7 @@ In another terminal, interact with the pod over gRPC; see
 Other lifecycle commands:
 
 ```sh
-./scripts/dev.sh deps-up    # Kafka, S3, Kafka UI, topics/bucket only
+./scripts/dev.sh deps-up    # Kafka, S3, Redis, Kafka UI, topics/bucket only
 ./scripts/dev.sh pod        # pod via Cargo against running dependencies
 ./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
 ./scripts/dev.sh topics     # list Kafka topics
@@ -86,6 +87,13 @@ temporary config in `apps/order-gateway/dev.env`; pod selection is a single
 `ORDER_GATEWAY_POD_URL`. Cancel requests include `symbol` because order ids are
 assigned per symbol. Successful submit/cancel responses contain order terms and
 omit timestamps in this slice.
+
+Submit/cancel are rate limited per participant through shared Redis (GCRA
+middleware), so multiple gateway replicas enforce one combined quota. Defaults
+and overrides live in `apps/order-gateway/dev.env`
+(`ORDER_GATEWAY_RATE_LIMIT_PER_SECOND=50`, `BURST=100`, timeout `200ms`,
+fail-open enabled). When Redis is unavailable, the gateway currently fails open
+and logs a warning; `/v1/health` is not rate limited.
 
 ## What you can inspect
 
@@ -159,6 +167,20 @@ Host-run pod defaults applied by `scripts/dev.sh`:
 Container-only overrides in Compose use service hostnames
 (`kafka:29092`, `http://s3:4566`), `0.0.0.0:50051`, and a named data volume.
 
+Host-run gateway defaults loaded from `apps/order-gateway/dev.env`:
+
+| Variable | Value |
+| --- | --- |
+| `ORDER_GATEWAY_ADDR` | `127.0.0.1:8081` |
+| `ORDER_GATEWAY_POD_URL` | `http://127.0.0.1:50051` |
+| `ORDER_GATEWAY_DEV_PARTICIPANT` | `dev` |
+| `ORDER_GATEWAY_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
+| `ORDER_GATEWAY_RATE_LIMIT_REDIS_URL` | `redis://127.0.0.1:6379` |
+| `ORDER_GATEWAY_RATE_LIMIT_PER_SECOND` | `50` |
+| `ORDER_GATEWAY_RATE_LIMIT_BURST` | `100` |
+| `ORDER_GATEWAY_RATE_LIMIT_TIMEOUT_MS` | `200` |
+| `ORDER_GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` |
+
 ## Container parity mode
 
 Run the pod as a container too (multi-stage build using
@@ -170,10 +192,10 @@ docker compose --profile app up --build
 
 Then interact from the host with `grpcurl`, `grpcui` or Postman against
 `127.0.0.1:50051`. Use `docker compose --profile app logs -f engine-pod` for
-pod logs. The
-container persists WAL in the `engine-pod-data` volume; checkpoints still go to
-the S3 service. `docker compose --profile app down` stops the stack; add `-v`
-(or run `./scripts/dev.sh reset`) to wipe volumes and `.dev/`.
+pod logs. The container persists WAL in the `engine-pod-data` volume;
+checkpoints still go to the S3 service. `docker compose --profile app down`
+stops the stack; add `-v` (or run `./scripts/dev.sh reset`) to wipe volumes and
+`.dev/`.
 
 For faster iteration, keep using `./scripts/dev.sh pod` (host Cargo + cached
 target directory) while dependencies remain in Compose.
@@ -220,22 +242,27 @@ run Kafka fallback.
 ./scripts/e2e.sh
 ```
 
-It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3,
-initializes topics/bucket, builds the debug `engine-pod` and `order-gateway`
-binaries, then runs one sequential scenario covering:
+It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3 +
+Redis, initializes topics/bucket, builds the debug `engine-pod` and
+`order-gateway` binaries, then runs sequential scenarios covering:
 
 - gateway `GET /v1/health` and REST input validation/error mapping,
 - submit, crossing fill and cancel through REST → gRPC → WAL,
 - `engine.wal.commands`, `market.events` and `private.reports` Kafka projections,
 - S3 checkpoint upload,
 - normal pod restart via checkpoint + local WAL tail,
-- node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data.
+- node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data,
+- shared Redis rate limiting across two gateway processes (combined quota,
+  `429 rate_limited` + `Retry-After`, per-participant isolation, unthrottled
+  health) and fail-open with an unreachable Redis URL.
 
-The E2E pod/gateway listen on alternate ports (`50061`/`18081`) but still use
-the Compose Kafka/S3 host ports (`9092`/`4566`); stop the normal local dev stack
-first if it is running. The script resets the isolated E2E volumes and
-`.dev/e2e` state and tears them down on exit. With images and build cache warm
-the scenario runs in about 10–20 seconds; cold image pulls/builds take longer.
+The E2E pod/gateway listen on alternate ports (`50061`/`18081` for the main
+scenario and `50062`/`18082`–`18084` for rate-limit gateways) but still use the
+Compose Kafka/S3/Redis host ports (`9092`/`4566`/`6379`); stop the normal local
+dev stack first if it is running. The script resets the isolated E2E volumes
+and `.dev/e2e` state and tears them down on exit. With images and build cache
+warm the scenarios run in roughly 15–25 seconds; cold image pulls/builds take
+longer.
 
 E2E is not part of `cargo test --workspace` or normal PR CI. The
 `.github/workflows/e2e.yml` workflow runs it on manual dispatch, release

@@ -94,6 +94,9 @@ mailbox is full. `order-gateway` is a basic REST scaffold (`POST /v1/orders`,
 `POST /v1/orders/{order_id}/cancel` with `symbol` in the body, `GET
 /v1/health`) targeting one pod URL, with temporary dev participant/header and
 symbol tick/lot config, decimal-string conversion and pod error mapping.
+Submit/cancel are rate limited per participant through shared Redis
+(`tower-rate-limit-fred`/Fred GCRA), failing open when Redis is unavailable;
+health is unthrottled.
 Idempotency table, OAuth/pod selection, presence-based private report
 routing/WS gateway, and epoch fencing are still future work. New apps and
 crates should be added only when their first slice is actually being built.

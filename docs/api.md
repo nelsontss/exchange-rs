@@ -32,7 +32,7 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
 - The private WebSocket authenticates with an `auth` frame within 5 seconds of
   connecting (Section 6). The public market-data WebSocket is unauthenticated.
 - Rate limits are per participant and per connection. REST returns `429` with
-  `Retry-After`. WebSocket returns an error and may close with `4429`.
+  `Retry-After`; limits are shared across gateway replicas through Redis. WebSocket returns an error and may close with `4429`.
 - Maximum subscriptions per market-data connection: 100 symbols. Maximum
   `depth`: 100. Idle connections are closed after 60 seconds without a ping.
 
@@ -51,7 +51,8 @@ REST errors always use one envelope:
 ```
 
 `request_id` is echoed when the request carried one. `details` may be present
-on `order_not_active`.
+on `order_not_active`. Rate-limit rejections (`429`) happen before the JSON
+body is parsed, so `request_id` may be omitted on `rate_limited` errors.
 
 | HTTP | `code` | Meaning |
 | --- | --- | --- |

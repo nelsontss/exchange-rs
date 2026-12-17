@@ -10,8 +10,9 @@ segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
 node-loss fallback plus public `market.events` and private `private.reports`
 projection per symbol. `order-gateway` exposes a basic REST scaffold
 (`POST /v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`)
-against one pod; OAuth/pod selection, private WebSocket consumers and the other
-apps are still future work.
+against one pod with shared Redis-backed per-participant rate limiting
+(fail-open on Redis outage); OAuth/pod selection, private WebSocket consumers
+and the other apps are still future work.
 
 For local development with Kafka, S3-compatible checkpoints and Kafka UI, see
 [docs/local-dev.md](docs/local-dev.md):

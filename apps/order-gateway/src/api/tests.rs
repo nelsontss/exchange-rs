@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
+use axum::http::header::RETRY_AFTER;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use exchange_proto::exchange::v1::{
@@ -14,7 +15,7 @@ use exchange_proto::exchange::v1::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{AppState, router};
+use super::{AppState, map_rate_limit_response, router};
 use crate::client::{PodCommandClient, PodRpcError};
 use crate::money::SymbolSpecs;
 
@@ -446,6 +447,39 @@ async fn maps_pod_rejections_and_rpc_failures() {
         response_json(response).await["error"]["code"],
         json!("timeout")
     );
+}
+
+#[tokio::test]
+async fn rate_limit_response_adapter_rewrites_429_and_preserves_retry_after() {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, axum::http::HeaderValue::from_static("3"));
+
+    let mapped = map_rate_limit_response(response).await;
+    assert_eq!(mapped.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        mapped
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("3")
+    );
+    let json = response_json(mapped).await;
+    assert_eq!(json["error"]["code"], json!("rate_limited"));
+    assert_eq!(
+        json["error"]["message"],
+        json!("slow down; see Retry-After")
+    );
+    assert!(json["error"].get("request_id").is_none());
+
+    let mapped = map_rate_limit_response(Response::new(Body::from("untouched"))).await;
+    assert_eq!(mapped.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(mapped.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(&bytes[..], b"untouched");
 }
 
 #[tokio::test]

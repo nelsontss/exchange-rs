@@ -62,6 +62,15 @@ impl ApiError {
         )
     }
 
+    /// Rate limit exceeded (`429 rate_limited`).
+    pub fn rate_limited() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "slow down; see Retry-After",
+        )
+    }
+
     /// Unexpected internal error (`500 internal_error`).
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)

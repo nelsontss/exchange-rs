@@ -12,7 +12,7 @@ usage() {
 Usage: ./scripts/dev.sh <command>
 
 Commands:
-  up          Start Kafka/S3/Kafka UI, initialize topics/bucket, run engine-pod in foreground
+  up          Start Kafka/S3/Redis/Kafka UI, initialize topics/bucket, run engine-pod in foreground
   deps-up     Start dependencies and initialize topics/bucket
   pod         Run engine-pod via Cargo against local dependencies
   gateway     Run order-gateway via Cargo against the local pod
@@ -32,6 +32,7 @@ Host order-gateway defaults:
   ORDER_GATEWAY_ADDR=127.0.0.1:8081
   ORDER_GATEWAY_POD_URL=http://127.0.0.1:50051
   ORDER_GATEWAY_SYMBOLS=BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001
+  ORDER_GATEWAY_RATE_LIMIT_REDIS_URL=redis://127.0.0.1:6379
 EOF
 }
 
@@ -74,11 +75,12 @@ configure_gateway_env() {
   export ORDER_GATEWAY_POD_URL="${ORDER_GATEWAY_POD_URL:-http://127.0.0.1:50051}"
   export ORDER_GATEWAY_DEV_PARTICIPANT="${ORDER_GATEWAY_DEV_PARTICIPANT:-dev}"
   export ORDER_GATEWAY_SYMBOLS="${ORDER_GATEWAY_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
+  export ORDER_GATEWAY_RATE_LIMIT_REDIS_URL="${ORDER_GATEWAY_RATE_LIMIT_REDIS_URL:-redis://127.0.0.1:6379}"
 }
 
 deps_up() {
   require_docker
-  docker compose up -d --wait kafka s3
+  docker compose up -d --wait kafka s3 redis
   docker compose run --rm --no-deps kafka-init
   docker compose run --rm --no-deps s3-init
   docker compose up -d kafka-ui
@@ -99,6 +101,7 @@ case "$command" in
     echo "Dependencies ready:"
     echo "  Kafka:      127.0.0.1:9092"
     echo "  S3:         http://127.0.0.1:4566"
+    echo "  Redis:      127.0.0.1:6379"
     echo "  Kafka UI:   http://127.0.0.1:8080"
     echo "  gRPC:       $ENGINE_POD_ADDR"
     echo "  State:      $ENGINE_POD_DATA_DIR"
@@ -112,7 +115,7 @@ case "$command" in
     ;;
   deps-up)
     deps_up
-    echo "Dependencies ready: Kafka 127.0.0.1:9092, S3 http://127.0.0.1:4566, Kafka UI http://127.0.0.1:8080"
+    echo "Dependencies ready: Kafka 127.0.0.1:9092, S3 http://127.0.0.1:4566, Redis 127.0.0.1:6379, Kafka UI http://127.0.0.1:8080"
     ;;
   pod)
     configure_host_pod_env

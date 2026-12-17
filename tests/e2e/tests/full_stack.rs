@@ -107,6 +107,8 @@ async fn run_scenario() -> Result<(), String> {
         env::var("E2E_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:9092".to_string());
     let s3_endpoint =
         env::var("E2E_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:4566".to_string());
+    let redis_url =
+        env::var("E2E_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
     let pod_addr = env::var("E2E_POD_ADDR").unwrap_or_else(|_| "127.0.0.1:50061".to_string());
     let gateway_addr =
         env::var("E2E_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".to_string());
@@ -146,6 +148,11 @@ async fn run_scenario() -> Result<(), String> {
             "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001".to_string(),
         ),
         ("ORDER_GATEWAY_REQUEST_TIMEOUT_MS", "5000".to_string()),
+        ("ORDER_GATEWAY_RATE_LIMIT_REDIS_URL", redis_url),
+        ("ORDER_GATEWAY_RATE_LIMIT_PER_SECOND", "1000".to_string()),
+        ("ORDER_GATEWAY_RATE_LIMIT_BURST", "1000".to_string()),
+        ("ORDER_GATEWAY_RATE_LIMIT_TIMEOUT_MS", "200".to_string()),
+        ("ORDER_GATEWAY_RATE_LIMIT_FAIL_OPEN", "true".to_string()),
     ];
 
     let mut pod = ProcessGuard::spawn(
@@ -577,6 +584,16 @@ async fn post_order(
     participant: &str,
     body: Value,
 ) -> Result<(StatusCode, Value), String> {
+    let (status, _, body) = post_order_raw(client, url, participant, body).await?;
+    Ok((status, body))
+}
+
+async fn post_order_raw(
+    client: &reqwest::Client,
+    url: &str,
+    participant: &str,
+    body: Value,
+) -> Result<(StatusCode, Option<String>, Value), String> {
     let response = client
         .post(url)
         .header("x-participant-id", participant)
@@ -585,11 +602,16 @@ async fn post_order(
         .await
         .map_err(|error| format!("POST {url}: {error}"))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let body = response
         .json::<Value>()
         .await
         .map_err(|error| format!("decode response from {url}: {error}"))?;
-    Ok((status, body))
+    Ok((status, retry_after, body))
 }
 
 async fn wait_tcp(addr: &str, timeout: Duration) -> Result<(), String> {
@@ -727,4 +749,203 @@ fn consume_topic(
         ));
     }
     Ok(records)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ./scripts/e2e.sh (Docker Kafka/S3/Redis and built binaries)"]
+async fn shared_redis_rate_limit_enforced_across_gateways_and_fail_open() {
+    if let Err(error) = run_rate_limit_scenario().await {
+        panic!("Rate-limit E2E scenario failed: {error}");
+    }
+}
+
+async fn run_rate_limit_scenario() -> Result<(), String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| "cannot resolve workspace root".to_string())?
+        .to_path_buf();
+    let bin_dir = env::var("E2E_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target/debug"));
+    let work_dir = env::var("E2E_WORK_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join(".dev/e2e"));
+    let logs_dir = work_dir.join("logs");
+    fs::create_dir_all(&logs_dir)
+        .map_err(|error| format!("create {}: {error}", logs_dir.display()))?;
+    let pod_data_dir = work_dir.join("rate-limit-pod-data");
+    if pod_data_dir.exists() {
+        fs::remove_dir_all(&pod_data_dir)
+            .map_err(|error| format!("clear {}: {error}", pod_data_dir.display()))?;
+    }
+
+    let pod_binary = bin_dir.join("engine-pod");
+    let gateway_binary = bin_dir.join("order-gateway");
+    if !pod_binary.exists() || !gateway_binary.exists() {
+        return Err(format!(
+            "missing binaries under {}; run ./scripts/e2e.sh",
+            bin_dir.display()
+        ));
+    }
+
+    let kafka_brokers =
+        env::var("E2E_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:9092".to_string());
+    let s3_endpoint =
+        env::var("E2E_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:4566".to_string());
+    let redis_url =
+        env::var("E2E_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+    let pod_addr = "127.0.0.1:50062".to_string();
+    let gateway_a_addr = "127.0.0.1:18082".to_string();
+    let gateway_b_addr = "127.0.0.1:18083".to_string();
+    let gateway_fail_open_addr = "127.0.0.1:18084".to_string();
+    let pod_url = format!("http://{pod_addr}");
+
+    let pod_envs = vec![
+        ("ENGINE_POD_ADDR", pod_addr.clone()),
+        ("ENGINE_POD_SYMBOLS", "ETH-USD".to_string()),
+        ("ENGINE_POD_MAILBOX_CAPACITY", "1024".to_string()),
+        ("ENGINE_POD_DATA_DIR", pod_data_dir.display().to_string()),
+        (
+            "ENGINE_POD_CHECKPOINT_URL",
+            "s3://exchange-checkpoints/e2e-rate-limit".to_string(),
+        ),
+        ("ENGINE_POD_CHECKPOINT_INTERVAL", "10000".to_string()),
+        ("ENGINE_POD_KAFKA_BROKERS", kafka_brokers),
+        ("ENGINE_POD_KAFKA_TOPIC", "engine.wal.commands".to_string()),
+        ("ENGINE_POD_KAFKA_MARKET_TOPIC", "market.events".to_string()),
+        (
+            "ENGINE_POD_KAFKA_PRIVATE_TOPIC",
+            "private.reports".to_string(),
+        ),
+        ("AWS_ACCESS_KEY_ID", "test".to_string()),
+        ("AWS_SECRET_ACCESS_KEY", "test".to_string()),
+        ("AWS_DEFAULT_REGION", "us-east-1".to_string()),
+        ("AWS_ENDPOINT_URL_S3", s3_endpoint),
+        ("AWS_ALLOW_HTTP", "true".to_string()),
+    ];
+
+    let mut pod = ProcessGuard::spawn(
+        "rate-limit engine-pod",
+        &pod_binary,
+        &pod_envs,
+        &logs_dir.join("rate-limit-pod.log"),
+    )?;
+    wait_tcp(&pod_addr, Duration::from_secs(20)).await?;
+
+    let gateway_env = |addr: &str, redis: &str, fail_open: bool| {
+        vec![
+            ("ORDER_GATEWAY_ADDR", addr.to_string()),
+            ("ORDER_GATEWAY_POD_URL", pod_url.clone()),
+            ("ORDER_GATEWAY_DEV_PARTICIPANT", "dev".to_string()),
+            (
+                "ORDER_GATEWAY_SYMBOLS",
+                "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001".to_string(),
+            ),
+            ("ORDER_GATEWAY_REQUEST_TIMEOUT_MS", "5000".to_string()),
+            ("ORDER_GATEWAY_RATE_LIMIT_REDIS_URL", redis.to_string()),
+            ("ORDER_GATEWAY_RATE_LIMIT_PER_SECOND", "1".to_string()),
+            ("ORDER_GATEWAY_RATE_LIMIT_BURST", "1".to_string()),
+            ("ORDER_GATEWAY_RATE_LIMIT_TIMEOUT_MS", "100".to_string()),
+            ("ORDER_GATEWAY_RATE_LIMIT_FAIL_OPEN", fail_open.to_string()),
+        ]
+    };
+
+    let _gateway_a = ProcessGuard::spawn(
+        "rate-limit gateway a",
+        &gateway_binary,
+        &gateway_env(&gateway_a_addr, &redis_url, true),
+        &logs_dir.join("rate-limit-gateway-a.log"),
+    )?;
+    let _gateway_b = ProcessGuard::spawn(
+        "rate-limit gateway b",
+        &gateway_binary,
+        &gateway_env(&gateway_b_addr, &redis_url, true),
+        &logs_dir.join("rate-limit-gateway-b.log"),
+    )?;
+    let _gateway_fail_open = ProcessGuard::spawn(
+        "rate-limit gateway fail-open",
+        &gateway_binary,
+        &gateway_env(&gateway_fail_open_addr, "redis://127.0.0.1:6399", true),
+        &logs_dir.join("rate-limit-gateway-fail-open.log"),
+    )?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("build HTTP client: {error}"))?;
+    let gateway_a = format!("http://{gateway_a_addr}");
+    let gateway_b = format!("http://{gateway_b_addr}");
+    let gateway_fail_open = format!("http://{gateway_fail_open_addr}");
+    wait_health(&client, &gateway_a, Duration::from_secs(20)).await?;
+    wait_health(&client, &gateway_b, Duration::from_secs(20)).await?;
+    wait_health(&client, &gateway_fail_open, Duration::from_secs(20)).await?;
+
+    let order = |request_id: &str| {
+        json!({
+            "request_id": request_id,
+            "symbol": "ETH-USD",
+            "side": "buy",
+            "price": "2000.50",
+            "quantity": "1.0"
+        })
+    };
+    let orders_a = format!("{gateway_a}/v1/orders");
+    let orders_b = format!("{gateway_b}/v1/orders");
+
+    let (status, _, body) = post_order_raw(&client, &orders_a, "rl-acct-1", order("rl-1")).await?;
+    assert_eq!(status, StatusCode::CREATED, "first request: {body}");
+
+    let (status, retry_after, body) =
+        post_order_raw(&client, &orders_b, "rl-acct-1", order("rl-2")).await?;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "second gateway shares quota: {body}"
+    );
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert!(retry_after.is_some(), "429 must include Retry-After");
+    assert!(
+        body["error"].get("request_id").is_none(),
+        "limiter rejection omits request_id"
+    );
+
+    let (status, _, body) = post_order_raw(&client, &orders_a, "rl-acct-1", order("rl-3")).await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "retry: {body}");
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    let (status, _, body) = post_order_raw(&client, &orders_b, "rl-acct-2", order("rl-4")).await?;
+    assert_eq!(status, StatusCode::CREATED, "other participant: {body}");
+
+    for base in [&gateway_a, &gateway_b] {
+        for _ in 0..5 {
+            let response = client
+                .get(format!("{base}/v1/health"))
+                .send()
+                .await
+                .map_err(|error| format!("GET {base}/v1/health: {error}"))?;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    let orders_fail_open = format!("{gateway_fail_open}/v1/orders");
+    for request_id in ["fail-open-1", "fail-open-2"] {
+        let (status, _, body) = post_order_raw(
+            &client,
+            &orders_fail_open,
+            "rl-fail-open",
+            order(request_id),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "Redis unavailable must fail open: {body}"
+        );
+    }
+    println!("shared Redis rate limit + fail-open ok");
+
+    pod.stop();
+    Ok(())
 }

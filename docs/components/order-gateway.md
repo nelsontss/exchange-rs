@@ -61,6 +61,30 @@ sequenceDiagram
     W--)C: fill/done/cancel_ack (live-only)
 ```
 
+### Rate limiting architecture
+
+Order commands are rate limited per participant before body parsing/handler
+execution:
+
+- `tower-rate-limit-fred` enforces GCRA atomically in Redis via Lua; multiple
+  gateway replicas share one `order-gateway:rate-limit:orders:{participant}` key
+  so quotas are global across replicas.
+- The temporary key extractor uses `X-Participant-Id` (fallback dev
+  participant); OAuth will replace it without changing the limiter.
+- Submit and cancel share the order-entry budget; `GET /v1/health` is not
+  limited.
+- Quota: configurable `per_second` (1–1000, mapped to GCRA emission interval)
+  and `burst` (`u16` capacity).
+- Fred pool sets a per-command timeout so Redis stalls cannot hang requests.
+- Failure policy is currently **fail-open**: `fail_open(true)` allows commands
+  and logs limiter errors when Redis is unavailable. Startup also fails open
+  with a warning. This prioritizes availability over strict quota during a
+  Redis outage; add alerting/monitoring and later consider a local fallback
+  limiter or circuit breaker.
+- `429` responses are rewritten to the standard JSON error envelope while
+  preserving `Retry-After`; `request_id` is omitted because the JSON body has
+  not been parsed yet.
+
 ### Current scaffold seams
 
 Until the control plane exists, the implemented gateway uses explicitly
@@ -161,10 +185,11 @@ then `order_id`.
 - No engine reads, no authoritative order book/order sequencing, no WAL.
 - Implemented: REST submit/cancel/health scaffold, decimal tick/lot conversion
   with temporary symbol config, dev participant seam, pod outcome/error
-  mapping, lazy gRPC channel.
-- Not yet implemented: OAuth token format/provider, control-plane symbol/place
+  mapping, lazy gRPC channel, shared Redis GCRA rate limits with fail-open.
+- Not yet implemented: OAuth token format/provider, control-plane symbol/placement
   watch, pod/symbol routing, REST query endpoints, private WS/report-router
-  consumption, request-id idempotency storage, rate limits, epoch fencing.
+  consumption, request-id idempotency storage, epoch fencing, distributed
+  observability/metrics for limiter fail-open alerts.
 - Private WS may be a separate app consuming `private.reports`; the routing
   architecture above is independent of whether it shares the REST gateway
   process.
