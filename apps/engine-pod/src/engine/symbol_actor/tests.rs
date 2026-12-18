@@ -6,11 +6,14 @@ use exchange_domain::{ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
-use super::SymbolHandle;
+use super::SymbolActorHandle;
 use crate::checkpoint::{CheckpointError, CheckpointStore};
+use crate::engine::BookSnapshot;
+use crate::engine::MatchingSymbolEngine;
 use crate::engine::clock::SystemClock;
 use crate::engine::order::{CancelAck, CancelRequest, Order, SubmitAck};
-use crate::engine::symbol_engine::{SymbolCheckpoint, SymbolCommands, SymbolEngine};
+use crate::engine::symbol_engine::{SymbolCheckpoint, SymbolEngine};
+use crate::kafka::{EventBatch, EventProjection};
 use crate::wal::{LogStore, WalError, WalRecord};
 
 fn order(request_id: &str) -> Order {
@@ -26,28 +29,35 @@ fn order(request_id: &str) -> Order {
 }
 
 struct RecordingEngine {
-    inner: SymbolEngine,
+    inner: MatchingSymbolEngine,
     events: Arc<Mutex<Vec<&'static str>>>,
 }
 
-impl SymbolCommands for RecordingEngine {
-    fn submit(&mut self, order: &Order) -> SubmitAck {
+impl SymbolEngine for RecordingEngine {
+    fn submit(&mut self, order: &Order, command_seq: u64) -> SubmitAck {
         self.events.lock().expect("events lock").push("apply");
-        self.inner.submit(order)
+        self.inner.submit(order, command_seq)
     }
 
-    fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck {
+    fn cancel(&mut self, cancel: &CancelRequest, command_seq: u64) -> CancelAck {
         self.events.lock().expect("events lock").push("apply");
-        self.inner.cancel(cancel)
+        self.inner.cancel(cancel, command_seq)
+    }
+
+    fn public_book_snapshot(&self) -> BookSnapshot {
+        self.inner.public_book_snapshot()
     }
 
     fn checkpoint(&self) -> SymbolCheckpoint {
         self.inner.capture_checkpoint()
     }
 
-    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, CheckpointError> {
+    fn restore(
+        checkpoint: SymbolCheckpoint,
+        latest_command_seq: u64,
+    ) -> Result<Self, CheckpointError> {
         Ok(Self {
-            inner: SymbolEngine::restore_checkpoint(checkpoint)?,
+            inner: MatchingSymbolEngine::restore_checkpoint(checkpoint, latest_command_seq)?,
             events: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -109,7 +119,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let batches = Arc::new(Mutex::new(Vec::new()));
     let engine = RecordingEngine {
-        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        inner: MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         events: events.clone(),
     };
     let store = RecordingStore {
@@ -119,7 +129,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         trims: Arc::new(Mutex::new(Vec::new())),
         fail_sync: false,
     };
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         4,
         engine,
@@ -130,6 +140,11 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -147,7 +162,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let batches = Arc::new(Mutex::new(Vec::new()));
     let engine = RecordingEngine {
-        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        inner: MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         events: events.clone(),
     };
     let store = RecordingStore {
@@ -157,7 +172,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         trims: Arc::new(Mutex::new(Vec::new())),
         fail_sync: true,
     };
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         4,
         engine,
@@ -168,6 +183,11 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -208,7 +228,7 @@ impl LogStore for GatedStore {
 }
 
 #[tokio::test]
-async fn queued_commands_share_one_wal_sync_batch() {
+async fn queued_commands_each_append_and_sync_their_own_record() {
     let batches = Arc::new(Mutex::new(Vec::new()));
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -217,10 +237,10 @@ async fn queued_commands_share_one_wal_sync_batch() {
         entered: Some(entered_tx),
         release: Some(release_rx),
     };
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         8,
-        SymbolEngine::new(Symbol::from("BTC-USD")),
+        MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         Box::new(store),
         Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
@@ -228,6 +248,11 @@ async fn queued_commands_share_one_wal_sync_batch() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -252,7 +277,7 @@ async fn queued_commands_share_one_wal_sync_batch() {
         reply.await.expect("queued reply").expect("queued ack");
     }
 
-    assert_eq!(*batches.lock().expect("batches lock"), vec![1, 4]);
+    assert_eq!(*batches.lock().expect("batches lock"), vec![1, 1, 1, 1, 1]);
 }
 
 struct GatedCheckpointStore {
@@ -294,7 +319,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
     });
 
     let engine = RecordingEngine {
-        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        inner: MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         events: events.clone(),
     };
     let store = RecordingStore {
@@ -304,7 +329,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         trims: trims.clone(),
         fail_sync: false,
     };
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         8,
         engine,
@@ -315,6 +340,11 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -386,7 +416,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
     let rotates = Arc::new(Mutex::new(Vec::new()));
     let trims = Arc::new(Mutex::new(Vec::new()));
     let engine = RecordingEngine {
-        inner: SymbolEngine::new(Symbol::from("BTC-USD")),
+        inner: MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         events: events.clone(),
     };
     let store = RecordingStore {
@@ -397,7 +427,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         fail_sync: false,
     };
     let (failed_tx, failed_rx) = oneshot::channel();
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         8,
         engine,
@@ -410,6 +440,11 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -467,10 +502,10 @@ async fn queued_commands_fail_without_acking_on_wal_sync_failure() {
         entered: Some(entered_tx),
         release: Some(release_rx),
     };
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &Symbol::from("BTC-USD"),
         8,
-        SymbolEngine::new(Symbol::from("BTC-USD")),
+        MatchingSymbolEngine::new(Symbol::from("BTC-USD")),
         Box::new(store),
         Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
@@ -478,6 +513,11 @@ async fn queued_commands_fail_without_acking_on_wal_sync_failure() {
         0,
         0,
         None,
+        None,
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 

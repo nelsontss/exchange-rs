@@ -10,10 +10,10 @@ mod kafka;
 mod wal;
 
 pub use engine::{
-    CancelAck, CancelRejectCode, CancelRequest, CommandError, DEFAULT_CHECKPOINT_INTERVAL,
-    DEFAULT_MAILBOX_CAPACITY, Order, OrderSnapshot, Pod, PodConfig, PodError, RejectCode,
-    SubmitAck,
+    BookLevelSnapshot, BookSnapshot, BookSnapshotError, CancelAck, CancelRejectCode, CancelRequest,
+    CommandError, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAILBOX_CAPACITY, Order, OrderSnapshot, Pod,
+    PodConfig, PodError, PublicBookSnapshot, RejectCode, SubmitAck,
 };
-pub use grpc::SymbolService;
+pub use grpc::{MarketDataGrpcService, SymbolService};
 pub use kafka::KafkaConfig;
 pub use wal::WalError;

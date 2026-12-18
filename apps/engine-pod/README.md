@@ -5,9 +5,10 @@ Architecture and design rationale live in
 [../../docs/components/engine-pod.md](../../docs/components/engine-pod.md);
 client-facing behavior is in [../../docs/api.md](../../docs/api.md).
 
-Status: implemented command handling, WAL, checkpoints, Kafka event/report
-projection and WAL-fallback recovery; private-report routing/WS and epoch
-fencing are future work. For the local Kafka/S3 dev stack and direct gRPC
+Status: implemented command handling, WAL, checkpoints, at-least-once WAL
+shipping, best-effort Kafka event/report projection and WAL-fallback recovery;
+private-report routing/WS, persisted report resources and epoch fencing are
+future work. For the local Kafka/S3 dev stack and direct gRPC
 interaction, see [../../docs/local-dev.md](../../docs/local-dev.md); local pod
 env defaults live in [`dev.env`](dev.env).
 
@@ -18,12 +19,24 @@ apps/engine-pod/src/
   main.rs                   tracing, env config, tonic server boot
   engine/
     pod.rs                  Pod open/recovery/startup, PodConfig, PodError
-    symbol_actor.rs         per-symbol OS actor thread, mailbox, WAL commit loop
-    symbol_engine.rs        SymbolEngine: matching engine + order registry + checkpoint
+    symbol_actor/
+      mod.rs                module declarations and re-exports
+      actor.rs              SymbolActor thread state + WAL commit/checkpoint loop
+      actor/handle.rs       SymbolActorHandle spawn + try_submit/try_cancel/book_snapshot
+      actor_command.rs      ActorCommand + CommandReply
+      mailbox_drain.rs      MailboxDrain
+      progress.rs           ActorProgress shared completion state
+      replay.rs             replay_records startup recovery helper
+      snapshot_request.rs   SnapshotRequest on-demand snapshot request
+    symbol_engine/
+      mod.rs                SymbolEngine trait + checkpoint/order-metadata types
+      symbol_engine.rs      MatchingSymbolEngine: matching engine + order registry
+    snapshot.rs             public-safe book snapshot types/errors
     order.rs                Order, CancelRequest, SubmitAck/CancelAck, rejects
     clock.rs                injected Clock for WAL timestamps
   grpc/
     symbol_service.rs       unary SymbolService rpc SubmitOrder/CancelOrder
+    market_data_service.rs  MarketDataService.GetBookSnapshot public snapshot RPC
   wal/
     record.rs               frame codec (version/CRC/record), parse/truncate
     file.rs                 FileSegmentLog (segments, rotation, trim, recovery)
@@ -35,8 +48,9 @@ apps/engine-pod/src/
   kafka/
     mod.rs                  KafkaConfig, WalPublisher, EventPublisher, KafkaWalSource,
                             KafkaRuntime, KafkaError
-    wal_projector.rs        per-symbol WAL frame shipping to engine.wal.commands
-    event_projector.rs      shadow SymbolEngine replay -> market.events/private.reports
+    wal_projector.rs        WalProjector struct: WAL frame shipping to engine.wal.commands
+    event_projector.rs      EventProjector best-effort publisher (bounded retries)
+    event_collector.rs      EventProjection/EventCollector: engine events -> public/private reports
     rdkafka.rs              rdkafka producer/consumer adapters
 ```
 
@@ -58,7 +72,8 @@ apps/engine-pod/src/
 Without `ENGINE_POD_KAFKA_BROKERS`, the pod runs local-only: matching, WAL and
 checkpoints still work; no Kafka projectors are spawned and checkpoint trimming
 does not wait for Kafka. With Kafka enabled, checkpoints and WAL trimming wait
-for both WAL and event projections to acknowledge through the barrier.
+for the WAL Projector to acknowledge through the barrier; Event Projector
+publication is best-effort and does not gate checkpoints.
 
 ## Startup and recovery
 
@@ -69,7 +84,7 @@ for both WAL and event projections to acknowledge through the barrier.
 2. Restore a `SymbolEngine` (matching engine checkpoint + order registry) or
    create a fresh one. `last_symbol_seq` is the checkpoint base sequence `N`
    (0 when no checkpoint). The checkpoint's `last_public_offset` seeds the
-   event projector.
+   actor's event projection public offset.
 3. Open the segmented local WAL under
    `<data_dir>/<encoded-symbol>/wal/`.
    - Records with `symbol_seq <= N` are filtered as checkpoint-covered.
@@ -77,12 +92,13 @@ for both WAL and event projections to acknowledge through the barrier.
      gaps refuse startup for that symbol.
 4. If the symbol WAL directory was **absent** (fresh node after node loss) and
    Kafka is configured, run Kafka fallback recovery (below). Otherwise replay
-   the local WAL tail `> N` through `SymbolEngine`.
+   the local WAL tail `> N` through the authoritative `SymbolEngine`, collecting
+   projected events for the Event Projector on a best-effort basis.
 5. Spawn, for the symbol:
    - one actor OS thread + bounded command mailbox,
    - the Snapshotter tokio task (checkpoint upload),
    - the async WAL Projector when Kafka is enabled,
-   - the async Event Projector + shadow `SymbolEngine` when Kafka is enabled.
+   - the async best-effort Event Projector when Kafka is enabled.
 
 `PodError` aggregates startup/recovery failures: `Wal(WalError)`,
 `Checkpoint(String)`, `Kafka(String)`, or `Config(String)`. Failures from a
@@ -97,11 +113,13 @@ gRPC SubmitOrder/CancelOrder
  Pod::submit/cancel ── try_send (bounded crossbeam channel) ──▶ symbol actor thread
    (unknown symbol rejected immediately)          │
                                                   ▼
-                                  drain up to 256 queued commands
+                                  dequeue one command
                                   assign symbol_seq + ts
-                                  WAL append batch + fsync
-                                  apply each command to SymbolEngine
-                                  reply to each oneshot
+                                  WAL append + fsync
+                                  apply via collecting SymbolEngine
+                                  project events
+                                  reply to oneshot
+                                  fire-and-forget EventBatch
                                   publish committed_seq + Notify
                                   maybe rotate WAL / emit checkpoint
 ```
@@ -110,18 +128,22 @@ gRPC SubmitOrder/CancelOrder
 - The gRPC handler never waits for mailbox space: `try_send` returns
   `Overloaded` immediately when full (mapped to gRPC/proto `Overloaded`);
   a stopped symbol returns `Unavailable`.
-- Group commit: up to 256 commands dequeue together; one WAL batch write and
-  one `sync_data` precedes applying the batch.
+- Per-command durability: each dequeued command appends one WAL record and
+  calls `sync_data` before apply/ack. Group commit is a future throughput
+  optimization.
 - Sequence/timestamp assignment (`symbol_seq`, `ts_micros`) happens on dequeue
   before WAL append. Rejected engine commands are still sequenced/logged and
   replay deterministically to the same rejection.
-- `committed_seq` (atomic) + per-projector `Notify` wakes the WAL and Event
-  projectors after a batch is durable/applied. The actor never awaits Kafka or
-  network I/O.
-- A second control channel brings checkpoint/projector acks back to the actor
-  (`CheckpointDurable`, `CheckpointFailed`, `ProjectorShipped`,
-  `ProjectorFailed`, `EventsShipped`, `EventProjectorFailed`).
-- `SymbolEngine` keeps the matching `Engine<i64,u64>` plus an order registry
+- `committed_seq` (atomic) + `Notify` wakes the WAL Projector after a command
+  is durable/applied. Projected events are offered to the Event Projector via a
+  bounded fire-and-forget channel; full/closed queue drops the batch. The actor
+  never awaits Kafka or network I/O.
+- Background task completion is shared `ActorProgress` state plus a bounded(1)
+  wake signal (no `ActorControl` message channel): Snapshotter writes
+  checkpoint durable/failed, WAL Projector writes shipped seq/position or
+  failure; the actor polls on wake. Event Projector publication is best-effort
+  and never acks to the actor.
+- `MatchingSymbolEngine` implements the `SymbolEngine` trait and keeps the matching `Engine<i64,u64>` plus an order registry
   (`order_id -> participant, request_id, symbol, side, price, quantity, TIF`).
   Accepted orders (including terminal ones) remain in the registry for
   cancel-state/ownership checks, private report attribution and checkpoints.
@@ -187,25 +209,25 @@ identity.
 - Trigger gate in the actor (Kafka enabled):
   - command interval reached since `last_checkpoint_seq`,
   - WAL projector acknowledged through `last_seq`,
-  - Event Projector acknowledged through `last_seq`,
-  - no checkpoint upload in flight,
-  - Event Projector has not failed.
+  - no checkpoint upload in flight.
 - At the barrier:
   1. Actor captures the immutable `Checkpoint` state (engine checkpoint +
      registry clone + sequence/position/offset metadata).
   2. Actor rotates the WAL segment.
   3. Actor sends the snapshot to the in-process async **Snapshotter** task and
      continues immediately (never awaits object-store I/O).
-  4. Snapshotter encodes + PUTs; on success sends `CheckpointDurable(seq)`;
-     on failure sends `CheckpointFailed`.
+  4. Snapshotter encodes + PUTs; on success records durable `seq` in shared
+     `ActorProgress`; on failure records checkpoint failure.
   5. Actor trims closed WAL segments covered by the durable checkpoint. Any
      trim failure fail-stops the symbol.
 - Checkpoint failure or successful-then-trim failure fail-stops that symbol;
   old checkpoint + all WAL segments remain recoverable.
-- Checkpoints only occur after both WAL and event projections have acked
-  through the barrier, so trimming never discards commands needed for
-  projection. Kafka lag pauses checkpoints/trimming and grows WAL; matching
-  continues.
+- Checkpoints only occur after WAL shipping has acked through the barrier, so
+  trimming always preserves commands needed for node-loss fallback. Event
+  publication is best-effort and does not gate checkpoints. Kafka WAL lag
+  pauses checkpoints/trimming and grows WAL; matching continues.
+- `last_public_offset` in the checkpoint is the actor's generated public event
+  offset through `last_seq`; event drops do not prevent checkpoint progress.
 
 ## Kafka projections
 
@@ -218,55 +240,45 @@ per-symbol projector tasks.
 - Async task per symbol reading committed WAL records after `shipped_seq` via
   `FileWalReader`; publishes binary WAL frames to `engine.wal.commands`
   keyed by symbol.
-- On success advances `shipped_seq` to the batch's last `symbol_seq` and sends
-  `ProjectorShipped { seq, position }` to the actor; on failure retries the
-  same batch with backoff. One in-flight batch per symbol.
+- On success advances `shipped_seq` to the batch's last `symbol_seq`, records
+  shipped `{seq, position}` in shared `ActorProgress`, and wakes the actor; on
+  failure retries the same batch with backoff. One in-flight batch per symbol.
 - At-least-once across restarts; duplicates are skipped by `symbol_seq` on
   fallback recovery.
-- Fatal projector errors (WAL read/lag) fail-stop that symbol (`ProjectorFailed`).
+- Fatal projector errors (WAL read/lag) record WAL-projector failure in `ActorProgress`; the actor fail-stops that symbol.
 
 ### Event Projector (`kafka/event_projector.rs`)
 
-- Owns a **shadow `SymbolEngine`** restored from the checkpoint (engine +
-  registry) or fresh when no checkpoint. Starting cursor is the checkpoint
-  sequence; it replays committed WAL tail commands `> processed_seq`.
-- Uses `matching-engine-rs` 0.2 synchronous collection
-  (`submit_collecting`/`cancel_collecting`, built on `submit_with_events`/
-  `cancel_with_events`) so one command's complete event stream is returned in
-  order without a broadcast ring/Lagged failure mode. Event sequence
-  continuity is still validated against the shadow engine sequence.
-- Command result mapping:
-  - `SubmitAck::Accepted` -> private `Ack`;
-    `Rejected` -> private `Reject` (engine rejection code).
-  - `CancelAck::Cancelled` -> private `CancelAck`;
-    `Rejected` -> private `Reject`.
-  - Engine events:
-    - `Fill` -> one public `Trade` (price, quantity, taker side) + two private
-      `Fill` reports (taker and maker, registry-derived participant,
-      request_id, order_id, side, role, taker side; deterministic `fill_id`).
-    - `Done` -> private `Done` report for the order owner (filled/cancelled,
-      filled/remaining).
-    - `LevelChanged` / `BboChanged` -> public market events.
-    - `Accepted` / `Rested` are consumed for sequence continuity only; public
-      lifecycle events are not emitted, private Ack/CancelAck cover them.
-- Public events go to `market.events` keyed by symbol, with a contiguous
-  per-symbol public `offset` (stored in checkpoints as `last_public_offset`),
-  `command_seq`, `ts_micros`, symbol, and public-only payload
-  (`Trade`/`LevelChanged`/`BboChanged`). No participant, request, or order ids.
-- Private reports go to `private.reports` keyed by `participant:symbol`, with
-  deterministic `event_id = evt-{command_seq}-{index}`, `command_seq`,
-  `ts_micros`, symbol, participant, and `Ack`/`Reject`/`CancelAck`/`Fill`/
-  `Done` payloads (including public trade fields on fills).
-- Keeps one pending batch in memory (up to 64 commands per chunk). On publish
-  failure it retains the pending batch and retries without re-applying the
-  shadow engine. Public and private both must ack before `EventsShipped { seq,
-  public_offset }` is sent to the actor.
-- Fatal projection errors (WAL read fail, event sequence gap, missing registry
-  metadata) are logged via `tracing`, send `EventProjectorFailed`, and pause
-  checkpoints/trimming but do not stop matching. Kafka publish failures are
-  warnings + retries, not fatal.
-- At-least-once duplicate semantics on restart/retry: public consumers dedupe
-  by `offset`; private consumers dedupe by `event_id`/`fill_id`.
+- Best-effort Kafka publisher only: no shadow `SymbolEngine`, no WAL reader,
+  no checkpoint state and no actor feedback channel.
+- The authoritative symbol actor uses `matching-engine-rs` 0.2 synchronous
+  collection (`submit_collecting`/`cancel_collecting`, built on
+  `submit_with_events`/`cancel_with_events`) during live apply and recovery
+  replay. `EventProjection`/`EventCollector` build public/private envelopes
+  inline from the command result, ordered engine events and authoritative order
+  registry metadata.
+- Each command's projected `EventBatch` is offered fire-and-forget through a
+  bounded `mpsc` channel (capacity 1024). If the channel is full or closed, the
+  batch is dropped with a warning so the actor never blocks.
+- `EventProjector` receives batches and publishes:
+  - `SubmitAck::Accepted` -> private `Ack`; `Rejected` -> private `Reject`.
+  - `CancelAck::Cancelled` -> private `CancelAck`; `Rejected` -> private `Reject`.
+  - `Fill` -> public `Trade` + taker+maker private `Fill` reports (deterministic
+    `fill_id`, registry-derived participant/request/order/side/role).
+  - `Done` -> private `Done` report.
+  - `LevelChanged` / `BboChanged` -> public deltas.
+  - Public events carry a generated per-symbol `offset` (seeded from checkpoint
+    `last_public_offset`), `command_seq`, `ts_micros`, symbol and public-only
+    payload. Private reports use deterministic `event_id =
+    evt-{command_seq}-{index}` keyed by `participant:symbol`.
+- Publication retries with exponential backoff up to `MAX_PUBLISH_ATTEMPTS = 6`
+  and drops the batch on exhaustion. Public/private publish failures may
+  duplicate on retry or drop events; consumers tolerate best-effort delivery.
+- Projection errors (event sequence gap, missing metadata) are logged and the
+  affected batch is dropped; they never fail the actor or stop checkpoints.
+- Best-effort contract: Kafka outages may lose `market.events`/`private.reports`.
+  Public market data recovers via engine snapshots; private reports will become
+  persisted queryable resources in a future slice.
 
 ## Node-loss fallback
 
@@ -281,15 +293,16 @@ configured:
      earliest (base sequence 0);
    - filter by symbol key, decode WAL frames, skip duplicates `<= N`, require
      contiguous `N+1, N+2, …`, stop at the committed high watermark.
-3. Replay recovered records into the fresh engine, materialize them into a new
-   local WAL segment and sync it, then start the actor/Event Projector.
+3. Replay recovered records into the fresh engine (projecting recovered events
+   best-effort), materialize them into a new local WAL segment and sync it, then
+   start the actor/Event Projector.
 4. Retention gaps, partition/topic mismatch, corrupt frames or Kafka
    unavailability on this node-loss path refuse startup rather than guess.
 
 RPO on node loss = commands after the last durable checkpoint/Kafka shipped
-position; local process crash with intact WAL loses no acked data. Kafka
-records are at-least-once, so recovered tail/events may be duplicated with
-identical sequence/offset; consumers dedupe.
+position; local process crash with intact WAL loses no acked data. WAL records
+are at-least-once, so recovered tail commands may be duplicated with identical
+`symbol_seq`; event projections are best-effort and may be dropped.
 
 ## gRPC command surface
 
@@ -308,6 +321,25 @@ belongs to the order gateway. `201` is weak: accepted order terms + assigned
 `order_id` only, no execution state; fills/cancels/done are asynchronous
 events.
 
+## Public book snapshot gRPC
+
+`exchange.v1.MarketDataService.GetBookSnapshot(symbol)` returns a public-safe
+L2 snapshot plus `latest_command_seq` and `last_offset`:
+
+- On-demand snapshot comes from the authoritative `SymbolEngine` book
+  (aggregated ticks/lots), `latest_command_seq` (last applied WAL `symbol_seq`,
+  not the matching engine internal event sequence) and `last_offset` (generated
+  public event offset through that command).
+- `SymbolActorHandle` sends a snapshot request/reply message to the actor; the
+  actor exclusively owns the engine and event projection (no engine mutex) and
+  at a command boundary between commands bundles the authoritative book snapshot
+  and public offset on demand. Snapshots may be ahead of best-effort Kafka
+  publication but reflect a coherent command boundary.
+- Snapshot gRPC is for lazy market-data seeding/recovery only; it does not add
+  public load to the matching path per client request.
+- Unknown symbol returns gRPC `NOT_FOUND`; stopped/unavailable snapshot returns
+  `UNAVAILABLE`.
+
 ## Error taxonomy
 
 - `WalError` — WAL I/O, frame corruption, sequence gaps, oversized records.
@@ -315,8 +347,8 @@ events.
   store/config failures.
 - `KafkaError` — Kafka producer/consumer/broker/retention/fallback record
   failures.
-- `ProjectionError` — Event Projector operational failures (WAL read, event
-  sequence gap, missing order metadata); logged, never written to WAL.
+- `ProjectionError` — event projection failures (event sequence gap, missing
+  order metadata); logged and batch-dropped, never written to WAL.
 - `PodError` — public pod-open error aggregating Wal/Checkpoint/Kafka/Config.
 
 ## Future work
@@ -327,6 +359,6 @@ events.
 - Epoch fencing/ownership leases in pod command gating and Kafka produce.
 - WAL/checkpoint hardening: locking, directory fsync, streaming recovery,
   retention/checkpoint config tuning.
-- If shadow replay CPU becomes significant, consider live actor event capture
-  or extracting projection work, while keeping synchronous per-command event
-  collection.
+- Persist private reports as queryable resources for REST reconciliation.
+- Kafka event publish retry limits/queue capacity can become configurable if
+  outage tolerances differ from the built-in best-effort constants.

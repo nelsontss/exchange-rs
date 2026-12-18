@@ -18,6 +18,22 @@ message MarketEventEnvelope {
   }
 }
 
+service MarketDataService {
+  rpc GetBookSnapshot(GetBookSnapshotRequest) returns (GetBookSnapshotResponse);
+}
+
+message GetBookSnapshotRequest {
+  string symbol = 1;
+}
+
+message GetBookSnapshotResponse {
+  string symbol = 1;
+  uint64 latest_command_seq = 2;
+  uint64 last_offset = 3;
+  repeated BookLevel bids = 4;
+  repeated BookLevel asks = 5;
+}
+
 message Trade {
   int64 price_ticks = 1;
   uint64 quantity_lots = 2;

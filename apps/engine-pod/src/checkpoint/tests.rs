@@ -10,8 +10,8 @@ use super::{
     Checkpoint, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore, decode_checkpoint,
     encode_checkpoint,
 };
+use crate::engine::MatchingSymbolEngine;
 use crate::engine::Order;
-use crate::engine::symbol_engine::SymbolEngine;
 
 fn order(request_id: &str, side: Side, price: i64, quantity: u64) -> Order {
     Order {
@@ -26,9 +26,9 @@ fn order(request_id: &str, side: Side, price: i64, quantity: u64) -> Order {
 }
 
 fn sample_checkpoint() -> Checkpoint {
-    let mut engine = SymbolEngine::new(Symbol::from("BTC-USD"));
-    engine.submit(&order("req-1", Side::Sell, 100, 5));
-    engine.submit(&order("req-2", Side::Buy, 100, 3));
+    let mut engine = MatchingSymbolEngine::new(Symbol::from("BTC-USD"));
+    engine.submit(&order("req-1", Side::Sell, 100, 5), 1);
+    engine.submit(&order("req-2", Side::Buy, 100, 3), 2);
     Checkpoint {
         last_symbol_seq: 7,
         last_public_offset: 11,
@@ -48,7 +48,9 @@ fn checkpoint_round_trip_and_restore() {
     let decoded = decode_checkpoint(&bytes).expect("decode");
     assert_eq!(decoded, checkpoint);
 
-    let restored = SymbolEngine::restore_checkpoint(decoded.state.clone()).expect("restore engine");
+    let restored =
+        MatchingSymbolEngine::restore_checkpoint(decoded.state.clone(), decoded.last_symbol_seq)
+            .expect("restore engine");
     assert_eq!(restored.capture_checkpoint(), decoded.state);
 }
 

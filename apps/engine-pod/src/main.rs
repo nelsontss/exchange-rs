@@ -1,7 +1,9 @@
+use std::sync::Arc;
 use std::{env, net::SocketAddr};
 
-use engine_pod::{KafkaConfig, Pod, PodConfig, SymbolService};
+use engine_pod::{KafkaConfig, MarketDataGrpcService, Pod, PodConfig, SymbolService};
 use exchange_domain::Symbol;
+use exchange_proto::exchange::v1::market_data_service_server::MarketDataServiceServer;
 use exchange_proto::exchange::v1::symbol_service_server::SymbolServiceServer;
 use tonic::transport::{Server, server::TcpIncoming};
 
@@ -38,10 +40,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config = config.with_kafka(kafka);
     }
     let pod = Pod::open_with_config(&data_dir, symbols, config).await?;
+    let pod = Arc::new(pod);
 
     let incoming = TcpIncoming::bind(addr)?;
     let addr = incoming.local_addr()?;
-    let service = SymbolServiceServer::new(SymbolService::new(pod));
+    let service = SymbolServiceServer::new(SymbolService::new(pod.clone()));
+    let market_data_service = MarketDataServiceServer::new(MarketDataGrpcService::new(pod));
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(exchange_proto::FILE_DESCRIPTOR_SET)
         .build_v1()?;
@@ -49,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("engine-pod listening on {addr}");
     Server::builder()
         .add_service(service)
+        .add_service(market_data_service)
         .add_service(reflection)
         .serve_with_incoming_shutdown(incoming, async {
             let _ = tokio::signal::ctrl_c().await;

@@ -1,5 +1,6 @@
 //! Kafka-backed WAL shipping and node-loss fallback recovery.
 
+mod event_collector;
 mod event_projector;
 mod rdkafka;
 #[cfg(test)]
@@ -19,9 +20,10 @@ use std::fmt;
 
 use crate::wal::{self, WalError, WalRecord};
 
-pub(crate) use event_projector::{EventProjectorSpawn, spawn_event_projector};
+pub(crate) use event_collector::{EventBatch, EventProjection, ProjectionError};
+pub(crate) use event_projector::EventProjector;
 pub(crate) use rdkafka::{RdKafkaEventPublisher, RdKafkaWalPublisher, RdKafkaWalSource};
-pub(crate) use wal_projector::spawn_wal_projector;
+pub(crate) use wal_projector::WalProjector;
 
 /// Kafka client, broker or fallback-record failure.
 #[derive(Debug)]

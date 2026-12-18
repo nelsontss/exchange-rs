@@ -1,5 +1,7 @@
 //! gRPC adapter exposing the pod's command surface.
 
+use std::sync::Arc;
+
 use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInForce};
 use exchange_proto::exchange::v1::{
     self, CancelOrderRequest, CancelOrderResponse, CancelRejection, OrderInfo, SubmitOrderRequest,
@@ -15,12 +17,12 @@ use crate::engine::{
 
 /// The pod's gRPC service implementation.
 pub struct SymbolService {
-    pod: Pod,
+    pod: Arc<Pod>,
 }
 
 impl SymbolService {
     /// Wraps a pod in the gRPC service.
-    pub fn new(pod: Pod) -> Self {
+    pub fn new(pod: Arc<Pod>) -> Self {
         Self { pod }
     }
 }

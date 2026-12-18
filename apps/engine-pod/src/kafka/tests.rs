@@ -7,13 +7,13 @@ use tokio::time::{sleep, timeout};
 
 use super::test_support::FakeKafka;
 use super::{
-    FileWalReader, KafkaConfig, KafkaError, KafkaWalSource, RdKafkaWalPublisher, RdKafkaWalSource,
-    WalPublisher,
+    EventBatch, EventProjection, FileWalReader, KafkaConfig, KafkaError, KafkaWalSource,
+    RdKafkaWalPublisher, RdKafkaWalSource, WalPublisher,
 };
 use crate::checkpoint::{CheckpointError, CheckpointStore, decode_checkpoint};
+use crate::engine::MatchingSymbolEngine;
+use crate::engine::SymbolActorHandle;
 use crate::engine::clock::SystemClock;
-use crate::engine::symbol_actor::{SymbolHandle, WalProjectorSpawn};
-use crate::engine::symbol_engine::SymbolEngine;
 use crate::engine::{CancelAck, CancelRejectCode, CancelRequest, Order, Pod, PodConfig, SubmitAck};
 use crate::wal::{FileSegmentLog, WalCommand, WalRecord};
 
@@ -161,22 +161,22 @@ async fn blocked_publish_does_not_block_actor_and_ships_in_sequence() {
     assert!(recovered.is_empty());
     let log = Arc::new(FakeKafka::new("engine.wal.commands", 4));
     let (entered_rx, release_tx) = log.block_next_publish();
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &symbol,
         8,
-        SymbolEngine::new(symbol.clone()),
+        MatchingSymbolEngine::new(symbol.clone()),
         Box::new(store),
         Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
         u64::MAX,
         0,
         0,
-        Some(WalProjectorSpawn {
-            wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
-            publisher: log.clone(),
-            shipped_seq: 0,
-            shipped_position: None,
-        }),
+        Some(Arc::new(FileWalReader::new(&wal_dir))),
+        Some(log.clone()),
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 
@@ -236,22 +236,22 @@ async fn projector_retries_failed_publish_from_same_sequence() {
     let (store, _) = test_segment(&wal_dir);
     let log = Arc::new(FakeKafka::new("engine.wal.commands", 4));
     log.fail_next(2);
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &symbol,
         8,
-        SymbolEngine::new(symbol.clone()),
+        MatchingSymbolEngine::new(symbol.clone()),
         Box::new(store),
         Arc::new(NoopCheckpointStore),
         Arc::new(SystemClock),
         u64::MAX,
         0,
         0,
-        Some(WalProjectorSpawn {
-            wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
-            publisher: log.clone(),
-            shipped_seq: 0,
-            shipped_position: None,
-        }),
+        Some(Arc::new(FileWalReader::new(&wal_dir))),
+        Some(log.clone()),
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
     let reply = handle
@@ -299,22 +299,22 @@ async fn checkpoint_waits_for_projection_and_records_kafka_position() {
     let checkpoint_store = Arc::new(CapturingCheckpointStore {
         stored: Mutex::new(Vec::new()),
     });
-    let handle = SymbolHandle::spawn(
+    let handle = SymbolActorHandle::spawn(
         &symbol,
         8,
-        SymbolEngine::new(symbol.clone()),
+        MatchingSymbolEngine::new(symbol.clone()),
         Box::new(store),
         checkpoint_store.clone(),
         Arc::new(SystemClock),
         1,
         0,
         0,
-        Some(WalProjectorSpawn {
-            wal_reader: Arc::new(FileWalReader::new(&wal_dir)),
-            publisher: log.clone(),
-            shipped_seq: 0,
-            shipped_position: None,
-        }),
+        Some(Arc::new(FileWalReader::new(&wal_dir))),
+        Some(log.clone()),
+        0,
+        None,
+        EventProjection::new(0, 0),
+        EventBatch::default(),
         None,
     );
 

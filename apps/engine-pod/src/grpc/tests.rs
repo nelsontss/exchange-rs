@@ -17,9 +17,10 @@ use tonic::transport::{Channel, Server, server::TcpIncoming};
 
 use super::SymbolService;
 use crate::checkpoint::{CheckpointError, CheckpointStore};
+use crate::engine::MatchingSymbolEngine;
 use crate::engine::symbol_engine::SymbolCheckpoint;
-use crate::engine::symbol_engine::{SymbolCommands, SymbolEngine};
-use crate::engine::{CancelAck, CancelRequest, Order, Pod, SubmitAck};
+use crate::engine::symbol_engine::SymbolEngine;
+use crate::engine::{BookSnapshot, CancelAck, CancelRequest, Order, Pod, SubmitAck};
 use crate::wal::{LogStore, WalError, WalRecord};
 
 const BTC: &str = "BTC-USD";
@@ -56,14 +57,14 @@ impl CheckpointStore for TestCheckpointStore {
 /// Real symbol engine with an optional gate that blocks the actor thread on
 /// its first command until the test releases it.
 struct GatedEngine {
-    inner: SymbolEngine,
+    inner: MatchingSymbolEngine,
     entered: Option<oneshot::Sender<()>>,
     release: Option<oneshot::Receiver<()>>,
 }
 
 impl GatedEngine {
     fn new(
-        inner: SymbolEngine,
+        inner: MatchingSymbolEngine,
         entered: Option<oneshot::Sender<()>>,
         release: Option<oneshot::Receiver<()>>,
     ) -> Self {
@@ -84,24 +85,31 @@ impl GatedEngine {
     }
 }
 
-impl SymbolCommands for GatedEngine {
-    fn submit(&mut self, order: &Order) -> SubmitAck {
+impl SymbolEngine for GatedEngine {
+    fn submit(&mut self, order: &Order, command_seq: u64) -> SubmitAck {
         self.wait_if_gated();
-        self.inner.submit(order)
+        self.inner.submit(order, command_seq)
     }
 
-    fn cancel(&mut self, cancel: &CancelRequest) -> CancelAck {
+    fn cancel(&mut self, cancel: &CancelRequest, command_seq: u64) -> CancelAck {
         self.wait_if_gated();
-        self.inner.cancel(cancel)
+        self.inner.cancel(cancel, command_seq)
+    }
+
+    fn public_book_snapshot(&self) -> BookSnapshot {
+        self.inner.public_book_snapshot()
     }
 
     fn checkpoint(&self) -> SymbolCheckpoint {
         self.inner.capture_checkpoint()
     }
 
-    fn restore(checkpoint: SymbolCheckpoint) -> Result<Self, CheckpointError> {
+    fn restore(
+        checkpoint: SymbolCheckpoint,
+        latest_command_seq: u64,
+    ) -> Result<Self, CheckpointError> {
         Ok(Self::new(
-            SymbolEngine::restore_checkpoint(checkpoint)?,
+            MatchingSymbolEngine::restore_checkpoint(checkpoint, latest_command_seq)?,
             None,
             None,
         ))
@@ -125,7 +133,7 @@ async fn gated_pod(mailbox_capacity: usize) -> GatedPod {
         mailbox_capacity,
         u64::MAX,
         |symbol| {
-            let inner = SymbolEngine::new(symbol.clone());
+            let inner = MatchingSymbolEngine::new(symbol.clone());
             if symbol.as_str() == SLOW {
                 GatedEngine::new(inner, entered.take(), release.take())
             } else {
@@ -148,7 +156,7 @@ async fn spawn_server(pod: Pod) -> (SocketAddr, JoinHandle<()>) {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("valid address"))
         .expect("bind test listener");
     let addr = incoming.local_addr().expect("local address");
-    let service = SymbolServiceServer::new(SymbolService::new(pod));
+    let service = SymbolServiceServer::new(SymbolService::new(Arc::new(pod)));
 
     let server = tokio::spawn(async move {
         Server::builder()
@@ -193,7 +201,7 @@ async fn mock_pod(symbols: Vec<Symbol>) -> Pod {
         symbols,
         crate::engine::DEFAULT_MAILBOX_CAPACITY,
         u64::MAX,
-        |symbol| SymbolEngine::new(symbol.clone()),
+        |symbol| MatchingSymbolEngine::new(symbol.clone()),
         |_, _| Box::new(TestLog) as Box<dyn LogStore>,
         |_| Arc::new(TestCheckpointStore) as Arc<dyn CheckpointStore>,
     )

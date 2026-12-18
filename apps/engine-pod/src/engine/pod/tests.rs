@@ -5,9 +5,10 @@ use exchange_domain::{OrderId, ParticipantId, RequestId, Side, Symbol, TimeInFor
 
 use super::Pod;
 use crate::checkpoint::{CheckpointError, CheckpointStore};
-use crate::engine::symbol_engine::SymbolEngine;
+use crate::engine::MatchingSymbolEngine;
 use crate::engine::{
-    CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot, RejectCode, SubmitAck,
+    BookSnapshotError, CancelAck, CancelRejectCode, CancelRequest, Order, OrderSnapshot,
+    RejectCode, SubmitAck,
 };
 use crate::wal::{LogStore, WalError, WalRecord};
 
@@ -44,7 +45,7 @@ async fn test_pod(symbols: Vec<Symbol>, mailbox_capacity: usize) -> Pod {
         symbols,
         mailbox_capacity,
         u64::MAX,
-        |symbol| SymbolEngine::new(symbol.clone()),
+        |symbol| MatchingSymbolEngine::new(symbol.clone()),
         |_, _| Box::new(TestLog) as Box<dyn LogStore>,
         |_| Arc::new(TestCheckpointStore) as Arc<dyn CheckpointStore>,
     )
@@ -536,7 +537,7 @@ async fn spawn_kafka_pod(
         vec![Symbol::from(BTC)],
         super::DEFAULT_MAILBOX_CAPACITY,
         checkpoint_interval,
-        |symbol| SymbolEngine::new(symbol.clone()),
+        |symbol| MatchingSymbolEngine::new(symbol.clone()),
         move |symbol, base_seq| {
             let wal_dir = data_root
                 .join(super::symbol_storage_name(symbol))
@@ -1039,7 +1040,7 @@ async fn event_publish_failure_retries_pending_batch_once() {
 }
 
 #[tokio::test]
-async fn checkpoint_waits_for_event_projector_ack() {
+async fn checkpoint_does_not_wait_for_event_projector() {
     let base = tempfile::tempdir().expect("tempdir");
     let data_dir = base.path().join("data");
     let checkpoint_objects = mock_checkpoint_object_store();
@@ -1066,12 +1067,65 @@ async fn checkpoint_waits_for_event_projector_ack() {
         .expect("event publish enters")
         .expect("entered signal");
     wait_until(|| kafka.records_for(&Symbol::from(BTC)).len() == 1).await;
-    sleep(Duration::from_millis(30)).await;
-    assert!(
-        !wal_empty(&data_dir),
-        "checkpoint/trim must wait for event projector ack"
-    );
-
-    release_tx.send(()).expect("release event publish");
     wait_until(|| wal_empty(&data_dir)).await;
+    release_tx.send(()).expect("release event publish");
+}
+
+#[tokio::test]
+async fn public_book_snapshot_tracks_command_seq_and_public_offset() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+    let pod = spawn_kafka_pod(data_dir, checkpoint_objects, kafka.clone(), u64::MAX / 2)
+        .await
+        .expect("open pod");
+
+    let empty = pod.book_snapshot(&symbol).await.expect("empty snapshot");
+    assert_eq!(empty.book.latest_command_seq, 0);
+    assert_eq!(empty.last_offset, 0);
+    assert!(empty.book.bids.is_empty());
+    assert!(empty.book.asks.is_empty());
+
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    wait_public_count(&kafka, &symbol, 2).await;
+    let snapshot = pod.book_snapshot(&symbol).await.expect("snapshot");
+    assert_eq!(snapshot.book.latest_command_seq, 1);
+    assert_eq!(snapshot.last_offset, 2);
+    assert!(snapshot.book.bids.is_empty());
+    assert_eq!(snapshot.book.asks.len(), 1);
+    assert_eq!(snapshot.book.asks[0].price_ticks, 100);
+    assert_eq!(snapshot.book.asks[0].quantity_lots, 5);
+
+    accepted(
+        pod.submit(order("req-2", "bob", Side::Buy, 100, 3, TimeInForce::Gtc))
+            .await
+            .unwrap(),
+    );
+    wait_public_count(&kafka, &symbol, 5).await;
+    let snapshot = pod.book_snapshot(&symbol).await.expect("snapshot");
+    assert_eq!(snapshot.book.latest_command_seq, 2);
+    assert_eq!(snapshot.last_offset, 5);
+    assert!(snapshot.book.bids.is_empty());
+    assert_eq!(snapshot.book.asks.len(), 1);
+    assert_eq!(snapshot.book.asks[0].quantity_lots, 2);
+
+    assert_eq!(
+        pod.book_snapshot(&Symbol::from("ETH-USD"))
+            .await
+            .unwrap_err(),
+        BookSnapshotError::UnknownSymbol
+    );
 }

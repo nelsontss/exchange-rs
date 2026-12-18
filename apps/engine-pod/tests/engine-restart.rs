@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use engine_pod::{Pod, PodConfig, SymbolService};
@@ -30,7 +31,7 @@ async fn start_server_with_config(
     let pod = Pod::open_with_config(data_dir, vec![Symbol::from(BTC)], config)
         .await
         .expect("open pod");
-    let service = SymbolServiceServer::new(SymbolService::new(pod));
+    let service = SymbolServiceServer::new(SymbolService::new(Arc::new(pod)));
 
     let server = tokio::spawn(async move {
         Server::builder()

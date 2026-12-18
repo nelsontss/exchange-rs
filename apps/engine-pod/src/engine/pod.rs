@@ -6,19 +6,24 @@ use std::sync::Arc;
 
 use exchange_domain::Symbol;
 
+use super::SymbolActorHandle;
 use super::clock::{Clock, SystemClock};
 use super::order::{
     CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, RejectCode, SubmitAck,
 };
-use super::symbol_actor::{SymbolHandle, WalProjectorSpawn, replay_records};
-use super::symbol_engine::{SymbolCommands, SymbolEngine};
+use super::snapshot::{BookSnapshotError, PublicBookSnapshot};
+use super::symbol_actor::replay_records;
+use super::{MatchingSymbolEngine, SymbolEngine};
 use std::fmt;
 
 use crate::checkpoint::{
     Checkpoint, CheckpointError, CheckpointStore, KafkaPosition, ObjectStoreCheckpointStore,
     decode_checkpoint, object_store_from_url,
 };
-use crate::kafka::{EventProjectorSpawn, KafkaConfig, KafkaError, KafkaRuntime};
+use crate::kafka::{
+    EventBatch, EventProjection, EventPublisher, KafkaConfig, KafkaError, KafkaRuntime,
+    WalPublisher, WalReader,
+};
 use crate::wal::{FileSegmentLog, LogStore, WalError, WalRecord};
 
 /// Default number of commands a symbol actor may have queued.
@@ -136,7 +141,7 @@ impl PodConfig {
 
 /// Hosts one matching engine thread per configured symbol.
 pub struct Pod {
-    symbols: BTreeMap<Symbol, SymbolHandle>,
+    symbols: BTreeMap<Symbol, SymbolActorHandle>,
 }
 
 impl Pod {
@@ -180,7 +185,7 @@ impl Pod {
             symbols,
             config.mailbox_capacity,
             config.checkpoint_interval,
-            |symbol| SymbolEngine::new(symbol.clone()),
+            |symbol| MatchingSymbolEngine::new(symbol.clone()),
             move |symbol, base_seq| {
                 let wal_dir = wal_root.join(symbol_storage_name(symbol)).join("wal");
                 let wal_missing = !wal_dir.exists();
@@ -214,7 +219,7 @@ impl Pod {
         checkpoint_factory: H,
     ) -> Self
     where
-        E: SymbolCommands,
+        E: SymbolEngine,
         F: FnMut(&Symbol) -> E,
         G: FnMut(&Symbol, u64) -> Box<dyn LogStore>,
         H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
@@ -244,7 +249,7 @@ impl Pod {
         kafka: Option<KafkaRuntime>,
     ) -> Result<Self, PodError>
     where
-        E: SymbolCommands,
+        E: SymbolEngine,
         F: FnMut(&Symbol) -> E,
         G: FnMut(&Symbol, u64) -> Result<(Box<dyn LogStore>, Vec<WalRecord>, bool), WalError>,
         H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
@@ -274,7 +279,7 @@ impl Pod {
         kafka: Option<KafkaRuntime>,
     ) -> Result<Self, PodError>
     where
-        E: SymbolCommands,
+        E: SymbolEngine,
         F: FnMut(&Symbol) -> E,
         G: FnMut(&Symbol, u64) -> Result<(Box<dyn LogStore>, Vec<WalRecord>, bool), WalError>,
         H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
@@ -289,7 +294,7 @@ impl Pod {
                 kafka.as_ref(),
             )
             .await?;
-            let handle = SymbolHandle::spawn(
+            let handle = SymbolActorHandle::spawn(
                 &symbol,
                 mailbox_capacity,
                 startup.engine,
@@ -299,8 +304,13 @@ impl Pod {
                 checkpoint_interval,
                 startup.base_seq,
                 startup.last_seq,
-                startup.wal_projector,
-                startup.event_projector,
+                startup.wal_reader,
+                startup.wal_publisher,
+                startup.shipped_seq,
+                startup.shipped_position,
+                startup.event_projection,
+                startup.recovered_events,
+                startup.event_publisher,
             );
             let previous = handles.insert(symbol.clone(), handle);
             assert!(previous.is_none(), "duplicate symbol config: {symbol}");
@@ -343,6 +353,18 @@ impl Pod {
             Err(_) => Err(CommandError::Unavailable),
         }
     }
+
+    /// Captures the public-safe L2 book snapshot and its public event offset.
+    pub async fn book_snapshot(
+        &self,
+        symbol: &Symbol,
+    ) -> Result<PublicBookSnapshot, BookSnapshotError> {
+        let handle = self
+            .symbols
+            .get(symbol)
+            .ok_or(BookSnapshotError::UnknownSymbol)?;
+        handle.book_snapshot().await
+    }
 }
 
 pub(crate) fn symbol_storage_name(symbol: &Symbol) -> String {
@@ -375,8 +397,13 @@ struct SymbolStartup<E> {
     checkpoint_store: Arc<dyn CheckpointStore>,
     base_seq: u64,
     last_seq: u64,
-    wal_projector: Option<WalProjectorSpawn>,
-    event_projector: Option<EventProjectorSpawn>,
+    wal_reader: Option<Arc<dyn WalReader>>,
+    wal_publisher: Option<Arc<dyn WalPublisher>>,
+    shipped_seq: u64,
+    shipped_position: Option<KafkaPosition>,
+    event_projection: EventProjection,
+    recovered_events: EventBatch,
+    event_publisher: Option<Arc<dyn EventPublisher>>,
 }
 
 async fn start_symbol<E, F, G, H>(
@@ -387,7 +414,7 @@ async fn start_symbol<E, F, G, H>(
     kafka: Option<&KafkaRuntime>,
 ) -> Result<SymbolStartup<E>, PodError>
 where
-    E: SymbolCommands,
+    E: SymbolEngine,
     F: FnMut(&Symbol) -> E,
     G: FnMut(&Symbol, u64) -> Result<(Box<dyn LogStore>, Vec<WalRecord>, bool), WalError>,
     H: FnMut(&Symbol) -> Arc<dyn CheckpointStore>,
@@ -397,14 +424,14 @@ where
         Some(bytes) => Some(decode_checkpoint(&bytes)?),
         None => None,
     };
-    let checkpoint_state = checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.state.clone());
     let checkpoint_public_offset = checkpoint
         .as_ref()
         .map_or(0, |checkpoint| checkpoint.last_public_offset);
     let (base_seq, checkpoint_position, mut engine) =
         restore_engine(symbol, checkpoint, engine_factory)?;
+    let mut event_projection =
+        EventProjection::new(checkpoint_public_offset, engine.engine_sequence());
+    let mut recovered_events = EventBatch::default();
     let (mut store, local_records, wal_missing) = log_factory(symbol, base_seq)?;
 
     let (last_seq, shipped_seq, shipped_position) = if wal_missing {
@@ -416,48 +443,48 @@ where
                 base_seq,
                 &mut engine,
                 &mut store,
+                &mut event_projection,
+                &mut recovered_events,
             )
             .await?;
             (last, last, position.or_else(|| checkpoint_position.clone()))
         } else {
-            let last = replay_records(&mut engine, &local_records, base_seq)?;
+            let last = replay_records(
+                &mut engine,
+                &local_records,
+                base_seq,
+                &mut event_projection,
+                &mut recovered_events,
+            )?;
             (last, base_seq, checkpoint_position.clone())
         }
     } else {
-        let last = replay_records(&mut engine, &local_records, base_seq)?;
+        let last = replay_records(
+            &mut engine,
+            &local_records,
+            base_seq,
+            &mut event_projection,
+            &mut recovered_events,
+        )?;
         (last, base_seq, checkpoint_position.clone())
     };
 
-    let wal_projector = kafka.map(|runtime| WalProjectorSpawn {
-        wal_reader: (runtime.wal_reader_factory)(symbol),
-        publisher: runtime.publisher.clone(),
-        shipped_seq,
-        shipped_position: shipped_position.clone(),
-    });
-    let event_projector = match kafka {
-        Some(runtime) => {
-            let shadow = match checkpoint_state {
-                Some(state) => SymbolEngine::restore_checkpoint(state)?,
-                None => SymbolEngine::new(symbol.clone()),
-            };
-            Some(EventProjectorSpawn {
-                shadow,
-                wal_reader: (runtime.wal_reader_factory)(symbol),
-                publisher: runtime.event_publisher.clone(),
-                processed_seq: base_seq,
-                public_offset: checkpoint_public_offset,
-            })
-        }
-        None => None,
-    };
+    let wal_reader = kafka.map(|runtime| (runtime.wal_reader_factory)(symbol));
+    let wal_publisher = kafka.map(|runtime| runtime.publisher.clone());
+    let event_publisher = kafka.map(|runtime| runtime.event_publisher.clone());
     Ok(SymbolStartup {
         engine,
         store,
         checkpoint_store,
         base_seq,
         last_seq,
-        wal_projector,
-        event_projector,
+        wal_reader,
+        wal_publisher,
+        shipped_seq,
+        shipped_position,
+        event_projection,
+        recovered_events,
+        event_publisher,
     })
 }
 
@@ -467,7 +494,7 @@ fn restore_engine<E, F>(
     engine_factory: &mut F,
 ) -> Result<(u64, Option<KafkaPosition>, E), PodError>
 where
-    E: SymbolCommands,
+    E: SymbolEngine,
     F: FnMut(&Symbol) -> E,
 {
     match checkpoint {
@@ -481,20 +508,23 @@ where
             }
             let base_seq = checkpoint.last_symbol_seq;
             let position = checkpoint.kafka_position;
-            let engine = E::restore(checkpoint.state)?;
+            let engine = E::restore(checkpoint.state, base_seq)?;
             Ok((base_seq, position, engine))
         }
         None => Ok((0, None, engine_factory(symbol))),
     }
 }
 
-async fn recover_from_kafka<E: SymbolCommands>(
+#[allow(clippy::too_many_arguments)]
+async fn recover_from_kafka<E: SymbolEngine>(
     runtime: &KafkaRuntime,
     symbol: &Symbol,
     checkpoint_position: Option<&KafkaPosition>,
     base_seq: u64,
     engine: &mut E,
     store: &mut Box<dyn LogStore>,
+    event_projection: &mut EventProjection,
+    recovered_events: &mut EventBatch,
 ) -> Result<(u64, Option<KafkaPosition>), PodError> {
     let recovered = runtime
         .source
@@ -506,7 +536,13 @@ async fn recover_from_kafka<E: SymbolCommands>(
     let position = recovered.last_position.ok_or_else(|| {
         PodError::Kafka("kafka recovery did not return the last record position".to_string())
     })?;
-    let last_seq = replay_records(engine, &recovered.records, base_seq)?;
+    let last_seq = replay_records(
+        engine,
+        &recovered.records,
+        base_seq,
+        event_projection,
+        recovered_events,
+    )?;
     store.append(&recovered.records)?;
     store.sync()?;
     Ok((last_seq, Some(position)))

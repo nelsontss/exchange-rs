@@ -1,0 +1,88 @@
+//! Shared completion state written by background tasks and polled by the actor.
+
+use std::sync::{Arc, Mutex};
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::checkpoint::KafkaPosition;
+
+struct ActorProgressState {
+    checkpoint_result: Option<Result<u64, ()>>,
+    wal_failed: bool,
+    shipped_seq: u64,
+    shipped_position: Option<KafkaPosition>,
+}
+
+/// Shared completion state written by background tasks and polled by the actor.
+///
+/// `wake` is only a capacity-1 unit signal so the blocking actor thread leaves its
+/// `select!` and polls `state`; the actual updates live in `state`.
+pub(crate) struct ActorProgress {
+    state: Mutex<ActorProgressState>,
+    wake: Sender<()>,
+}
+
+impl ActorProgress {
+    pub(super) fn new(
+        shipped_seq: u64,
+        shipped_position: Option<KafkaPosition>,
+    ) -> (Arc<Self>, Receiver<()>) {
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        (
+            Arc::new(Self {
+                state: Mutex::new(ActorProgressState {
+                    checkpoint_result: None,
+                    wal_failed: false,
+                    shipped_seq,
+                    shipped_position,
+                }),
+                wake: wake_tx,
+            }),
+            wake_rx,
+        )
+    }
+
+    fn wake(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    pub(super) fn record_checkpoint_result(&self, result: Result<u64, ()>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.checkpoint_result = Some(result);
+        }
+        self.wake();
+    }
+
+    pub(crate) fn record_wal_shipped(&self, seq: u64, position: KafkaPosition) {
+        if let Ok(mut state) = self.state.lock()
+            && seq >= state.shipped_seq
+        {
+            state.shipped_seq = seq;
+            state.shipped_position = Some(position);
+        }
+        self.wake();
+    }
+
+    pub(crate) fn record_wal_failed(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.wal_failed = true;
+        }
+        self.wake();
+    }
+
+    pub(super) fn take_checkpoint_result(&self) -> Result<Option<Result<u64, ()>>, ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        if state.wal_failed {
+            return Err(());
+        }
+        Ok(state.checkpoint_result.take())
+    }
+
+    pub(super) fn shipped(&self) -> Result<(u64, Option<KafkaPosition>), ()> {
+        let state = self.state.lock().map_err(|_| ())?;
+        if state.wal_failed {
+            return Err(());
+        }
+        Ok((state.shipped_seq, state.shipped_position.clone()))
+    }
+}
