@@ -1,9 +1,9 @@
 # Private market-data service — architectural internals
 
-Status: implemented in `apps/private-market-data` (live-only authenticated
-`/v1/ws/private` over Kafka `private.reports`, dev token verifier). Persisted
-report queries/REST reconciliation and presence-based report routing are future
-work.
+Status: implemented in `apps/private-market-data` (live-only JWT-authenticated
+`/v1/ws/private` over Kafka `private.reports`, verified offline via
+`exchange-auth` + cached identity JWKS). Persisted report queries/REST
+reconciliation and presence-based report routing are future work.
 
 ## Boundaries and responsibility
 
@@ -11,7 +11,8 @@ work.
 public `market-data` service and order entry:
 
 - consumes only `private.reports`,
-- resolves a client's auth token to one `ParticipantId`,
+- verifies a client's Bearer JWT (`read` scope) and resolves its `sub` to one
+  `ParticipantId`,
 - routes reports only to authenticated connections for that participant,
 - serves the private WebSocket JSON protocol from [../../docs/api.md](../../docs/api.md),
 - never consumes `market.events`, never serves public snapshots and never sends
@@ -27,14 +28,14 @@ flowchart TB
     end
 
     subgraph SVC["private-market-data process"]
-        MAIN["main.rs<br/>config + DevTokenVerifier + axum server"]
+        MAIN["main.rs<br/>config + JwksTokenVerifier + axum server"]
         ING["ingest/kafka.rs<br/>all partitions assigned at end offsets"]
         HUB["hub.rs<br/>participant → broadcast sender<br/>+ connection ids"]
         API["api/<br/>router + http health + ws"]
         WS["api/ws.rs<br/>auth handshake + op handling"]
         MSG["exchange_api::messages<br/>PrivateReportEnvelope → JSON"]
         SESS["exchange_api::ws<br/>WsSession / broadcast or mpsc outbound"]
-        AUTH["auth.rs<br/>TokenVerifier / DevTokenVerifier"]
+        AUTH["exchange-auth<br/>JwksTokenVerifier / JWKS cache"]
 
         subgraph PER["per client connection"]
             CONN["authenticated connection<br/>participant + broadcast::Receiver"]
@@ -60,17 +61,20 @@ flowchart TB
 - Handshake: `/v1/ws/private` upgrade, then client sends
   `{"op":"auth","token":"..."}` within `PRIVATE_DATA_AUTH_TIMEOUT_SECONDS`
   (default 5s).
-- Success: server writes `auth_ok` first, then registers the connection in the
-  hub under the resolved `ParticipantId`.
-- Failure: invalid/missing/bad/non-auth frame closes `4401 unauthorized`;
-  deadline expires closes `4408 auth_timeout`; verifier backend failure closes a
-  service-unavailable code and never registers the connection.
+- Success: server verifies the JWT offline against cached identity JWKS,
+  requires `read` scope, writes `auth_ok` first, then registers the connection
+  in the hub under the resolved `ParticipantId`.
+- Failure: invalid/missing/bad/non-auth frame or insufficient scope closes
+  `4401 unauthorized`; deadline expires closes `4408 auth_timeout`; verifier
+  key backend unavailable with no cached JWKS closes `1013 auth_unavailable`
+  and never registers the connection.
 - The token is never read from URLs, query strings or client-controlled
-  participant fields, and never logged.
-- `TokenVerifier` is the production seam. The first slice ships
-  `DevTokenVerifier` from `PRIVATE_DATA_DEV_TOKENS=token=participant,...`;
-  production should replace it with an OAuth/OIDC JWT/JWKS or introspection
-  verifier resolving the same participant identity used by the order gateway.
+  participant fields, and never logged. JWT expiry is checked only at the
+  handshake; an authenticated socket stays live until disconnect/idle/slow
+  close (reconnect/auth handles expiry).
+- Verification uses `exchange_auth::JwksTokenVerifier` configured with
+  `PRIVATE_DATA_JWKS_URL`, `PRIVATE_DATA_JWT_ISSUER`,
+  `PRIVATE_DATA_JWT_AUDIENCE`; keys are cached and refreshed on unknown `kid`.
 
 ## Participant isolation and routing
 
@@ -129,8 +133,9 @@ flowchart TB
 
 | Failure | Behavior |
 | --- | --- |
-| Invalid/expired token | close `4401 unauthorized` |
+| Invalid/expired token or missing `read` scope | close `4401 unauthorized` |
 | No auth within timeout | close `4408 auth_timeout` |
+| JWKS unavailable with no cached keys | close `1013 auth_unavailable` |
 | Kafka down/lagging at boot | startup fails; if running, consumer lag delays reports |
 | Malformed/unknown report | logged and dropped; service continues |
 | Slow WebSocket client | broadcast receiver lags or write blocks → close `1013 slow_consumer` |
@@ -139,7 +144,7 @@ flowchart TB
 
 ## Future work
 
-- OAuth/JWT/introspection `TokenVerifier` and token expiry/re-auth policy.
+- Token expiry mid-connection/re-auth policy, key rotation, and identity HA.
 - Persist private reports as queryable resources for REST reconciliation.
 - Presence/report-router architecture to avoid per-replica full-topic fan-out.
 - Optional per-participant symbol filters and rate limits.

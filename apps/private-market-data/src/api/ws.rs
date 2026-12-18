@@ -7,13 +7,13 @@ use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use exchange_api::messages::{auth_ok_message, error_message, pong_message};
 use exchange_api::ws::{AuthRead, WsEvent, WsSession};
+use exchange_auth::{AuthError, Scope, TokenVerifier};
 use exchange_domain::ParticipantId;
 use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::AppState;
-use crate::auth::{AuthError, TokenVerifier};
 use crate::hub::Hub;
 
 /// `GET /v1/ws/private` upgrade handler.
@@ -65,7 +65,14 @@ async fn authenticate(
                 return None;
             };
             match tokio::time::timeout_at(deadline, verifier.verify(&token)).await {
-                Ok(Ok(participant)) => Some(participant),
+                Ok(Ok(principal)) => {
+                    if principal.scopes.contains(Scope::Read) {
+                        Some(principal.participant)
+                    } else {
+                        session.close_with(4401, "unauthorized").await;
+                        None
+                    }
+                }
                 Ok(Err(AuthError::InvalidToken)) => {
                     session.close_with(4401, "unauthorized").await;
                     None

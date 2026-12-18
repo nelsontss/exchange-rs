@@ -1,12 +1,20 @@
 use std::sync::Arc;
 
-use private_market_data::{DevTokenVerifier, Hub, PrivateDataConfig, router, start_kafka_consumer};
+use exchange_auth::{JwksTokenVerifier, VerifierConfig};
+use private_market_data::{Hub, PrivateDataConfig, router, start_kafka_consumer};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let config = PrivateDataConfig::from_env()?;
-    let verifier = Arc::new(DevTokenVerifier::parse(&config.dev_tokens)?);
+    let verifier = Arc::new(JwksTokenVerifier::new(
+        config.jwks_url.clone(),
+        VerifierConfig {
+            issuer: config.jwt_issuer.clone(),
+            audience: config.jwt_audience.clone(),
+            leeway_secs: config.jwt_leeway_seconds,
+        },
+    )?);
     let hub = Arc::new(Hub::new(&config));
     let consumer = start_kafka_consumer(&config, hub.clone()).await?;
     let app = router(hub, verifier);

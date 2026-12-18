@@ -8,9 +8,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
 axum.workspace = true
 exchange-api.workspace = true
+exchange-auth.workspace = true
 exchange-domain.workspace = true
 exchange-proto.workspace = true
 futures-util.workspace = true

@@ -13,10 +13,9 @@ negotiates no presence/control-plane state in this slice.
 
 ```text
 apps/private-market-data/src/
-  main.rs                 tracing, config, token verifier, Kafka consumer, axum server
+  main.rs                 tracing, config, JwksTokenVerifier, Kafka consumer, axum server
   lib.rs                  module wiring + public startup helpers
-  config.rs               env config defaults/validation (tokens redacted in Debug)
-  auth.rs                 TokenVerifier trait + DevTokenVerifier (token=participant map)
+  config.rs               env config defaults/validation
   hub.rs                  participant -> broadcast sender + connection ids
   api/
     mod.rs                AppState + router (/v1/ws/private, /v1/health)
@@ -29,14 +28,14 @@ apps/private-market-data/src/
 
 Shared JSON message formatting (`exchange_api::messages`), WebSocket session
 transport (`exchange_api::ws`: `WsSession`, queue/broadcast outbound, ping/pong,
-idle and write timeouts), and decimal/symbol metadata (`exchange_domain`) live
-in workspace crates.
+idle and write timeouts), JWT/JWKS verification (`exchange_auth`), and
+decimal/symbol metadata (`exchange_domain`) live in workspace crates.
 
 ## Configuration
 
-Local defaults live in [`dev.env`](dev.env). `PRIVATE_DATA_DEV_TOKENS` is a
-development-only token mapping; replace `DevTokenVerifier` with an OAuth/JWT
-`TokenVerifier` in production.
+Local defaults live in [`dev.env`](dev.env). Authentication verifies JWTs
+offline using cached identity JWKS; identity is not on the report delivery
+path.
 
 | Env | Default | Purpose |
 | --- | --- | --- |
@@ -44,7 +43,10 @@ development-only token mapping; replace `DevTokenVerifier` with an OAuth/JWT
 | `PRIVATE_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` | Kafka brokers |
 | `PRIVATE_DATA_KAFKA_TOPIC` | `private.reports` | private report topic |
 | `PRIVATE_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` | temporary `SYMBOL:TICK:LOT` metadata |
-| `PRIVATE_DATA_DEV_TOKENS` | `dev-token=dev` | comma-separated `token=participant` mappings |
+| `PRIVATE_DATA_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` | identity JWKS endpoint (keys cached) |
+| `PRIVATE_DATA_JWT_ISSUER` | `http://127.0.0.1:8084` | expected JWT `iss` |
+| `PRIVATE_DATA_JWT_AUDIENCE` | `exchange` | expected JWT `aud` |
+| `PRIVATE_DATA_JWT_LEEWAY_SECONDS` | `30` | verifier clock-skew leeway |
 | `PRIVATE_DATA_AUTH_TIMEOUT_SECONDS` | `5` | time allowed for the initial `auth` frame |
 | `PRIVATE_DATA_IDLE_TIMEOUT_SECONDS` | `60` | WebSocket idle timeout without client traffic |
 | `PRIVATE_DATA_SLOW_QUEUE` | `256` | per-participant broadcast buffer capacity |
@@ -54,19 +56,22 @@ development-only token mapping; replace `DevTokenVerifier` with an OAuth/JWT
 Connect to `ws://<addr>/v1/ws/private`, send within the auth timeout:
 
 ```json
-{ "op": "auth", "token": "dev-token" }
+{ "op": "auth", "token": "<jwt>" }
 ```
 
 Server replies:
 
 ```json
-{ "type": "auth_ok", "participant": "dev", "ts": "..." }
+{ "type": "auth_ok", "participant": "acct_...", "ts": "..." }
 ```
 
-- Invalid/missing/bad auth or non-auth frame before auth closes `4401 unauthorized`.
+- Invalid/missing/expired JWT, missing `read` scope, or a non-auth frame before
+  auth closes `4401 unauthorized`.
 - No auth before the timeout closes `4408 auth_timeout`.
+- JWKS/key backend unavailable with no cached keys closes `1013 auth_unavailable`.
+- JWT expiry is checked at handshake only; reconnect/auth after expiry.
 - After auth the connection receives every `private.reports` message for that
-  participant (all symbols, multiple connections for a participant allowed).
+  participant from JWT `sub` (all symbols, multiple connections allowed).
 - Supported post-auth client ops: `ping` → `pong`. Other ops return an `error`.
 - Slow consumers (broadcast lag past `PRIVATE_DATA_SLOW_QUEUE` or a blocked write) close `1013 slow_consumer`.
 - Live-only: no replay or buffering for disconnected clients; persisted report
@@ -85,15 +90,18 @@ presence architecture can avoid the duplicated read fan-out.
 
 ## Local dev
 
-With the local stack (`./scripts/dev.sh up`) running, start in another terminal:
+With the local stack (`./scripts/dev.sh deps-up`) running, start `identity`
+(`./scripts/dev.sh identity`) and register/login to obtain a JWT. Start the
+private service in another terminal:
 
 ```sh
 ./scripts/dev.sh private-data
 ```
 
-Connect a WebSocket client to `ws://127.0.0.1:8083/v1/ws/private`.
-Submit orders through `./scripts/dev.sh gateway` using `x-participant-id: dev` or
-`acct-7` and authenticate with the matching token from `dev.env`.
+Connect a WebSocket client to `ws://127.0.0.1:8083/v1/ws/private` and send
+`{"op":"auth","token":"<jwt>"}`. Submit orders through
+`./scripts/dev.sh gateway` using the same JWT as `Authorization: Bearer` to see
+`ack`, `fill`, `done` and `cancel_ack` messages.
 
 ## Tests
 
@@ -101,7 +109,7 @@ Submit orders through `./scripts/dev.sh gateway` using `x-participant-id: dev` o
 cargo test -p private-market-data
 ```
 
-Full-stack ignored tests (Kafka + engine-pod + gateway + private service):
+Full-stack ignored tests (PostgreSQL + identity + Kafka + engine-pod + gateway + private service):
 
 ```sh
 ./scripts/e2e.sh

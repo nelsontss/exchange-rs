@@ -1,4 +1,6 @@
-//! Private market-data E2E: dev-token auth, participant isolation and live reports.
+//! Private market-data E2E: JWT auth, participant isolation and live reports.
+
+mod common;
 
 use std::env;
 use std::fs::{self, File};
@@ -89,7 +91,13 @@ async fn run_scenario() -> Result<(), String> {
     let pod_binary = bin_dir.join("engine-pod");
     let gateway_binary = bin_dir.join("order-gateway");
     let private_binary = bin_dir.join("private-market-data");
-    for binary in [&pod_binary, &gateway_binary, &private_binary] {
+    let identity_binary = bin_dir.join("identity");
+    for binary in [
+        &pod_binary,
+        &gateway_binary,
+        &private_binary,
+        &identity_binary,
+    ] {
         if !binary.exists() {
             return Err(format!(
                 "missing binary {}; run ./scripts/e2e.sh",
@@ -105,9 +113,11 @@ async fn run_scenario() -> Result<(), String> {
     let pod_addr = "127.0.0.1:50064".to_string();
     let gateway_addr = "127.0.0.1:18088".to_string();
     let private_addr = "127.0.0.1:18089".to_string();
+    let identity_addr = "127.0.0.1:18083".to_string();
     let pod_url = format!("http://{pod_addr}");
     let gateway_url = format!("http://{gateway_addr}");
     let private_url = format!("http://{private_addr}");
+    let identity_url = format!("http://{identity_addr}");
 
     let pod_envs = vec![
         ("ENGINE_POD_ADDR", pod_addr.clone()),
@@ -135,7 +145,11 @@ async fn run_scenario() -> Result<(), String> {
     let gateway_envs = vec![
         ("ORDER_GATEWAY_ADDR", gateway_addr.clone()),
         ("ORDER_GATEWAY_POD_URL", pod_url.clone()),
-        ("ORDER_GATEWAY_DEV_PARTICIPANT", "dev".to_string()),
+        (
+            "ORDER_GATEWAY_JWKS_URL",
+            format!("{identity_url}/.well-known/jwks.json"),
+        ),
+        ("ORDER_GATEWAY_JWT_ISSUER", identity_url.clone()),
         ("ORDER_GATEWAY_SYMBOLS", "SOL-USD:0.01:0.0001".to_string()),
         ("ORDER_GATEWAY_REQUEST_TIMEOUT_MS", "5000".to_string()),
     ];
@@ -145,13 +159,31 @@ async fn run_scenario() -> Result<(), String> {
         ("PRIVATE_DATA_KAFKA_TOPIC", "private.reports".to_string()),
         ("PRIVATE_DATA_SYMBOLS", "SOL-USD:0.01:0.0001".to_string()),
         (
-            "PRIVATE_DATA_DEV_TOKENS",
-            "alice-token=acct-7,dev-token=dev".to_string(),
+            "PRIVATE_DATA_JWKS_URL",
+            format!("{identity_url}/.well-known/jwks.json"),
         ),
+        ("PRIVATE_DATA_JWT_ISSUER", identity_url.clone()),
         ("PRIVATE_DATA_AUTH_TIMEOUT_SECONDS", "1".to_string()),
         ("PRIVATE_DATA_IDLE_TIMEOUT_SECONDS", "60".to_string()),
         ("PRIVATE_DATA_SLOW_QUEUE", "64".to_string()),
     ];
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("build HTTP client: {error}"))?;
+    let identity_envs = common::identity_envs(&identity_addr, &work_dir, "private-data");
+    let _identity = ProcessGuard::spawn(
+        "private-data identity",
+        &identity_binary,
+        &identity_envs,
+        &logs_dir.join("private-data-identity.log"),
+    )?;
+    common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
+    let alice =
+        common::register_and_login(&client, &identity_url, "private_alice", "password-123").await?;
+    let bob =
+        common::register_and_login(&client, &identity_url, "private_bob", "password-123").await?;
 
     let _pod = ProcessGuard::spawn(
         "private-data engine-pod",
@@ -167,10 +199,6 @@ async fn run_scenario() -> Result<(), String> {
         &gateway_envs,
         &logs_dir.join("private-data-gateway.log"),
     )?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("build HTTP client: {error}"))?;
     wait_health(&client, &gateway_url, Duration::from_secs(20)).await?;
 
     let _private = ProcessGuard::spawn(
@@ -185,8 +213,9 @@ async fn run_scenario() -> Result<(), String> {
     auth_failures(&ws_url).await?;
 
     let (mut alice_write, mut alice_read) =
-        connect_private(&ws_url, "alice-token", "acct-7").await?;
-    let (_bob_write, mut bob_read) = connect_private(&ws_url, "dev-token", "dev").await?;
+        connect_private(&ws_url, &alice.access_token, &alice.participant_id).await?;
+    let (_bob_write, mut bob_read) =
+        connect_private(&ws_url, &bob.access_token, &bob.participant_id).await?;
 
     // Post-auth ping/pong and second-auth rejection.
     send_json(&mut alice_write, json!({"op": "ping", "id": "p-1"})).await?;
@@ -195,7 +224,7 @@ async fn run_scenario() -> Result<(), String> {
     assert_eq!(pong["id"], "p-1");
     send_json(
         &mut alice_write,
-        json!({"op": "auth", "token": "dev-token"}),
+        json!({"op": "auth", "token": bob.access_token}),
     )
     .await?;
     let error = read_ws_json(&mut alice_read, Duration::from_secs(5)).await?;
@@ -207,7 +236,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_json(
         &client,
         &orders_url,
-        Some("acct-7"),
+        Some(&alice.access_token),
         json!({
             "request_id": "priv-sell",
             "symbol": "SOL-USD",
@@ -237,7 +266,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_json(
         &client,
         &orders_url,
-        Some("dev"),
+        Some(&bob.access_token),
         json!({
             "request_id": "priv-buy",
             "symbol": "SOL-USD",
@@ -308,7 +337,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_json(
         &client,
         &cancel_url,
-        Some("acct-7"),
+        Some(&alice.access_token),
         json!({"request_id": "priv-cancel", "symbol": "SOL-USD"}),
     )
     .await?;
@@ -442,12 +471,12 @@ async fn read_ws_close_code(read: &mut WsRead, timeout: Duration) -> Result<u16,
 async fn post_json(
     client: &reqwest::Client,
     url: &str,
-    participant: Option<&str>,
+    access_token: Option<&str>,
     body: Value,
 ) -> Result<(StatusCode, Value), String> {
     let mut request = client.post(url).json(&body);
-    if let Some(participant) = participant {
-        request = request.header("x-participant-id", participant);
+    if let Some(access_token) = access_token {
+        request = request.header("authorization", format!("Bearer {access_token}"));
     }
     let response = request
         .send()

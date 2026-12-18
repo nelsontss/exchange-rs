@@ -8,8 +8,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::routing::get;
 
-use crate::auth::TokenVerifier;
 use crate::hub::Hub;
+use exchange_auth::TokenVerifier;
 
 /// Shared service state for the private WebSocket and health endpoints.
 #[derive(Clone)]

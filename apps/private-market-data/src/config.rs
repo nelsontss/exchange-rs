@@ -14,8 +14,14 @@ pub const DEFAULT_KAFKA_BROKERS: &str = "127.0.0.1:9092";
 pub const DEFAULT_KAFKA_TOPIC: &str = "private.reports";
 /// Default temporary symbol metadata.
 pub const DEFAULT_SYMBOLS: &str = "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001";
-/// Default development token mapping (`token=participant,...`).
-pub const DEFAULT_DEV_TOKENS: &str = "dev-token=dev";
+/// Default identity JWKS endpoint.
+pub const DEFAULT_JWKS_URL: &str = "http://127.0.0.1:8084/.well-known/jwks.json";
+/// Default expected JWT issuer.
+pub const DEFAULT_JWT_ISSUER: &str = "http://127.0.0.1:8084";
+/// Default expected JWT audience.
+pub const DEFAULT_JWT_AUDIENCE: &str = "exchange";
+/// Default verifier clock-skew leeway.
+pub const DEFAULT_JWT_LEEWAY_SECONDS: u64 = 30;
 /// Default WebSocket authentication timeout.
 pub const DEFAULT_AUTH_TIMEOUT_SECONDS: u64 = 5;
 /// Default idle WebSocket timeout.
@@ -34,8 +40,14 @@ pub struct PrivateDataConfig {
     pub kafka_topic: String,
     /// Temporary symbol metadata (`PRIVATE_DATA_SYMBOLS`).
     pub symbols: SymbolSpecs,
-    /// Development token map (`PRIVATE_DATA_DEV_TOKENS`), raw `token=participant,...`.
-    pub dev_tokens: String,
+    /// Identity JWKS endpoint (`PRIVATE_DATA_JWKS_URL`).
+    pub jwks_url: String,
+    /// Expected JWT issuer (`PRIVATE_DATA_JWT_ISSUER`).
+    pub jwt_issuer: String,
+    /// Expected JWT audience (`PRIVATE_DATA_JWT_AUDIENCE`).
+    pub jwt_audience: String,
+    /// JWT clock-skew leeway in seconds (`PRIVATE_DATA_JWT_LEEWAY_SECONDS`).
+    pub jwt_leeway_seconds: u64,
     /// Time allowed for the initial WebSocket auth frame.
     pub auth_timeout: Duration,
     /// Idle WebSocket timeout.
@@ -52,7 +64,10 @@ impl fmt::Debug for PrivateDataConfig {
             .field("kafka_brokers", &self.kafka_brokers)
             .field("kafka_topic", &self.kafka_topic)
             .field("symbols", &self.symbols)
-            .field("dev_tokens", &"<redacted>")
+            .field("jwks_url", &self.jwks_url)
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("jwt_audience", &self.jwt_audience)
+            .field("jwt_leeway_seconds", &self.jwt_leeway_seconds)
             .field("auth_timeout", &self.auth_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("slow_queue", &self.slow_queue)
@@ -68,7 +83,13 @@ impl PrivateDataConfig {
         let kafka_topic = env_string("PRIVATE_DATA_KAFKA_TOPIC", DEFAULT_KAFKA_TOPIC);
         let symbols_raw = env_string("PRIVATE_DATA_SYMBOLS", DEFAULT_SYMBOLS);
         let symbols = SymbolSpecs::parse(&symbols_raw)?;
-        let dev_tokens = env_string("PRIVATE_DATA_DEV_TOKENS", DEFAULT_DEV_TOKENS);
+        let jwks_url = env_string("PRIVATE_DATA_JWKS_URL", DEFAULT_JWKS_URL);
+        let jwt_issuer = env_string("PRIVATE_DATA_JWT_ISSUER", DEFAULT_JWT_ISSUER);
+        let jwt_audience = env_string("PRIVATE_DATA_JWT_AUDIENCE", DEFAULT_JWT_AUDIENCE);
+        let jwt_leeway_seconds = env_u64(
+            "PRIVATE_DATA_JWT_LEEWAY_SECONDS",
+            DEFAULT_JWT_LEEWAY_SECONDS,
+        )?;
         let auth_timeout_seconds = env_u64(
             "PRIVATE_DATA_AUTH_TIMEOUT_SECONDS",
             DEFAULT_AUTH_TIMEOUT_SECONDS,
@@ -92,7 +113,10 @@ impl PrivateDataConfig {
             kafka_brokers,
             kafka_topic,
             symbols,
-            dev_tokens,
+            jwks_url,
+            jwt_issuer,
+            jwt_audience,
+            jwt_leeway_seconds,
             auth_timeout: Duration::from_secs(auth_timeout_seconds),
             idle_timeout: Duration::from_secs(idle_timeout_seconds),
             slow_queue,
