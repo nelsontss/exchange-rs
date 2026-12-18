@@ -24,7 +24,6 @@ apps/market-data/src/
   market/
     mod.rs
     book.rs               orderbook-l2 book projection + snapshot helpers
-    money.rs              temporary symbol tick/lot metadata + decimal formatting
   engine/
     mod.rs
     snapshot.rs           engine-pod gRPC MarketDataService client

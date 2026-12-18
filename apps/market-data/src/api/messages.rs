@@ -9,7 +9,7 @@ use exchange_proto::exchange::v1::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::market::money::SymbolSpec;
+use exchange_domain::SymbolSpec;
 
 /// REST `GET /v1/book/{symbol}` response.
 #[derive(Clone, Debug, Serialize)]
@@ -66,7 +66,14 @@ pub fn snapshot_view(
 fn format_levels(spec: &SymbolSpec, levels: Vec<(i64, u64)>) -> Result<Vec<[String; 2]>, String> {
     levels
         .into_iter()
-        .map(|(price, quantity)| Ok([spec.format_price(price)?, spec.format_quantity(quantity)?]))
+        .map(|(price, quantity)| {
+            Ok([
+                spec.format_price(price)
+                    .map_err(|error| error.to_string())?,
+                spec.format_quantity(quantity)
+                    .map_err(|error| error.to_string())?,
+            ])
+        })
         .collect()
 }
 
@@ -203,8 +210,10 @@ fn bbo_json(
     let level_json = |level: Option<&BookLevel>| -> Result<Value, String> {
         match level {
             Some(level) => Ok(json!([
-                spec.format_price(level.price_ticks)?,
-                spec.format_quantity(level.quantity_lots)?,
+                spec.format_price(level.price_ticks)
+                    .map_err(|error| error.to_string())?,
+                spec.format_quantity(level.quantity_lots)
+                    .map_err(|error| error.to_string())?,
             ])),
             None => Ok(Value::Null),
         }

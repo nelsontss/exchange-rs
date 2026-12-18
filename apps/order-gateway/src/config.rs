@@ -3,7 +3,7 @@
 use std::env;
 use std::time::Duration;
 
-use crate::money::SymbolSpecs;
+use exchange_domain::SymbolSpecs;
 
 /// Default HTTP listen address (avoids Kafka UI on port 8080 in local dev).
 pub const DEFAULT_GATEWAY_ADDR: &str = "127.0.0.1:8081";

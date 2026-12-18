@@ -18,7 +18,6 @@ apps/order-gateway/src/
   lib.rs
   config.rs        env config defaults and validation
   client.rs        PodCommandClient trait + tonic SymbolService adapter
-  money.rs         exact decimal-string <-> ticks/lots conversion and symbol specs
   api/
     mod.rs         AppState and REST router
     orders.rs      submit/cancel/health handlers and DTOs

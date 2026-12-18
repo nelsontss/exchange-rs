@@ -3,8 +3,10 @@
 //! This crate is pure domain logic: no I/O, no async runtime, no wire types.
 
 mod ids;
+mod money;
 
 pub use ids::{OrderId, ParticipantId, RequestId, Symbol};
+pub use money::{DecimalError, DecimalUnit, SymbolSpec, SymbolSpecs};
 
 use std::fmt;
 use std::str::FromStr;

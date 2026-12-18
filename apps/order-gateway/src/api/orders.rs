@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::AppState;
 use super::error::{ApiError, map_cancel_rejection, map_rpc_error, map_submit_rejection};
-use crate::money::{DecimalError, SymbolSpec};
+use exchange_domain::{DecimalError, SymbolSpec};
 
 const PARTICIPANT_HEADER: &str = "x-participant-id";
 

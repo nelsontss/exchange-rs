@@ -16,7 +16,7 @@ use tower::ServiceExt;
 
 use super::{AppState, router};
 use crate::client::{PodCommandClient, PodRpcError};
-use crate::money::SymbolSpecs;
+use exchange_domain::SymbolSpecs;
 
 type SubmitResult = Result<SubmitOrderResponse, PodRpcError>;
 type CancelResult = Result<CancelOrderResponse, PodRpcError>;

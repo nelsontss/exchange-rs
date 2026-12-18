@@ -1,10 +1,11 @@
-//! Exact decimal-string <-> integer ticks/lots conversion.
+//! Exact decimal-string <-> integer ticks/lots conversion and symbol metadata.
 //!
-//! Prices and quantities cross the REST boundary as decimal strings while the
-//! pod command protocol uses integer ticks/lots. All arithmetic here is integer
+//! Prices and quantities cross client boundaries as decimal strings while the
+//! engine protocol uses integer ticks/lots. All arithmetic here is integer
 //! arithmetic; no floating point is used for money.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 const MAX_DECIMAL_SCALE: u32 = 18;
 
@@ -18,6 +19,18 @@ pub enum DecimalError {
     /// The amount is too large to represent.
     Overflow,
 }
+
+impl fmt::Display for DecimalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Malformed => "invalid decimal string",
+            Self::OffUnit => "decimal value is not on a symbol unit",
+            Self::Overflow => "decimal value is out of range",
+        })
+    }
+}
+
+impl std::error::Error for DecimalError {}
 
 /// A positive decimal unit such as a tick size or lot size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +168,11 @@ impl SymbolSpecs {
     /// Looks up one symbol's tick/lot metadata.
     pub fn get(&self, symbol: &str) -> Option<&SymbolSpec> {
         self.symbols.get(symbol)
+    }
+
+    /// Iterates configured symbols and their metadata.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &SymbolSpec)> {
+        self.symbols.iter()
     }
 }
 

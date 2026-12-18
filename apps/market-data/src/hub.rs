@@ -13,7 +13,7 @@ use crate::api::messages::{BookSnapshotView, event_messages, snapshot_view};
 use crate::config::MarketDataConfig;
 use crate::engine::EngineSnapshotClient;
 use crate::market::book::{ApplyStatus, BookData};
-use crate::market::money::SymbolSpec;
+use exchange_domain::SymbolSpec;
 
 /// Channel bitmask: `book` updates.
 pub const CHANNEL_BOOK: u8 = 0b01;
@@ -431,8 +431,7 @@ mod tests {
             engine_url: "http://127.0.0.1:1".to_string(),
             kafka_brokers: "127.0.0.1:1".to_string(),
             kafka_topic: "market.events".to_string(),
-            symbols: crate::market::money::SymbolSpecs::parse("BTC-USD:0.01:0.0001")
-                .expect("symbols"),
+            symbols: exchange_domain::SymbolSpecs::parse("BTC-USD:0.01:0.0001").expect("symbols"),
             max_subscriptions: 2,
             slow_queue: 1,
             idle_timeout: Duration::from_secs(60),

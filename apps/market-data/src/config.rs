@@ -3,7 +3,7 @@
 use std::env;
 use std::time::Duration;
 
-use crate::market::money::SymbolSpecs;
+use exchange_domain::SymbolSpecs;
 
 /// Default HTTP/WS listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8082";

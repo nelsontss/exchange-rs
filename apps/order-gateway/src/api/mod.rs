@@ -11,7 +11,7 @@ use axum::Router;
 use axum::routing::{get, post};
 
 use crate::client::PodCommandClient;
-use crate::money::SymbolSpecs;
+use exchange_domain::SymbolSpecs;
 
 /// Shared gateway state.
 #[derive(Clone)]

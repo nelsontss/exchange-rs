@@ -6,9 +6,8 @@
 mod api;
 mod client;
 mod config;
-mod money;
 
 pub use api::{AppState, router};
 pub use client::{PodCommandClient, PodRpcError, TonicPodClient};
 pub use config::GatewayConfig;
-pub use money::{DecimalError, SymbolSpec, SymbolSpecs};
+pub use exchange_domain::{DecimalError, SymbolSpec, SymbolSpecs};

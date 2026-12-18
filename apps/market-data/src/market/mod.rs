@@ -1,4 +1,3 @@
-//! Market-data domain types: L2 book projection and decimal symbol metadata.
+//! Market-data domain types: L2 book projection.
 
 pub(crate) mod book;
-pub(crate) mod money;
