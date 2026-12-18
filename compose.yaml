@@ -126,6 +126,57 @@ services:
       s3-init:
         condition: service_completed_successfully
 
+  order-gateway:
+    build:
+      context: .
+      dockerfile: apps/order-gateway/Dockerfile
+    profiles: ["app"]
+    env_file:
+      - apps/order-gateway/dev.env
+    environment:
+      ORDER_GATEWAY_ADDR: 0.0.0.0:8081
+      ORDER_GATEWAY_POD_URL: http://engine-pod:50051
+    ports:
+      - "8081:8081"
+    depends_on:
+      engine-pod:
+        condition: service_started
+
+  market-data:
+    build:
+      context: .
+      dockerfile: apps/market-data/Dockerfile
+    profiles: ["app"]
+    env_file:
+      - apps/market-data/dev.env
+    environment:
+      MARKET_DATA_ADDR: 0.0.0.0:8082
+      MARKET_DATA_ENGINE_URL: http://engine-pod:50051
+      MARKET_DATA_KAFKA_BROKERS: kafka:29092
+    ports:
+      - "8082:8082"
+    depends_on:
+      engine-pod:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+
+  private-market-data:
+    build:
+      context: .
+      dockerfile: apps/private-market-data/Dockerfile
+    profiles: ["app"]
+    env_file:
+      - apps/private-market-data/dev.env
+    environment:
+      PRIVATE_DATA_ADDR: 0.0.0.0:8083
+      PRIVATE_DATA_KAFKA_BROKERS: kafka:29092
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
 volumes:
   kafka-data:
   localstack-data:

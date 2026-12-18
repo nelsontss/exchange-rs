@@ -20,10 +20,10 @@ private market-data WebSocket service.
 | `s3` | `localstack/localstack:4.4` | `http://127.0.0.1:4566` | S3-compatible checkpoint objects |
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
-| `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
-| `order-gateway` | `cargo run -p order-gateway` via `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
-| `market-data` | `cargo run -p market-data` via `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
-| `private-market-data` | `cargo run -p private-market-data` via `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
+| `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
+| `order-gateway` | `apps/order-gateway/Dockerfile` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
+| `market-data` | `apps/market-data/Dockerfile` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
+| `private-market-data` | `apps/private-market-data/Dockerfile` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
 idempotent producer, topic retention/fallback) and the S3 API through
@@ -249,26 +249,35 @@ Host-run private market-data defaults:
 | `PRIVATE_DATA_SLOW_QUEUE` | `256` |
 
 Container-only overrides in Compose use service hostnames
-(`kafka:29092`, `http://s3:4566`), `0.0.0.0:50051`, and a named data volume.
+(`kafka:29092`, `http://s3:4566`, `http://engine-pod:50051`), `0.0.0.0`
+listen addresses, and a named data volume for the pod.
 
 ## Container parity mode
 
-Run the pod as a container too (multi-stage build using
-`apps/engine-pod/Dockerfile`):
+Run all four applications as containers too (multi-stage builds in
+`apps/*/Dockerfile`):
 
 ```sh
 docker compose --profile app up --build
 ```
 
-Then interact from the host with `grpcurl`, `grpcui` or Postman against
-`127.0.0.1:50051`. Use `docker compose --profile app logs -f engine-pod` for
-pod logs. The
-container persists WAL in the `engine-pod-data` volume; checkpoints still go to
-the S3 service. `docker compose --profile app down` stops the stack; add `-v`
-(or run `./scripts/dev.sh reset`) to wipe volumes and `.dev/`.
+This starts Kafka, S3, Kafka UI, the initialized topics/bucket, `engine-pod`,
+`order-gateway`, `market-data` and `private-market-data`. From the host:
 
-For faster iteration, keep using `./scripts/dev.sh pod` (host Cargo + cached
-target directory) while dependencies remain in Compose.
+- gRPC pod: `127.0.0.1:50051`
+- REST gateway: `http://127.0.0.1:8081`
+- public market data: `http://127.0.0.1:8082` (`/v1/ws/market`)
+- private market data: `http://127.0.0.1:8083` (`/v1/ws/private`)
+
+Use `docker compose --profile app logs -f engine-pod order-gateway market-data
+private-market-data` for application logs. The pod container persists WAL in
+the `engine-pod-data` volume; checkpoints still go to the S3 service.
+`docker compose --profile app down` stops the stack; add `-v` (or run
+`./scripts/dev.sh reset`) to wipe volumes and `.dev/`.
+
+For faster iteration, keep using `./scripts/dev.sh pod`, `gateway`,
+`market-data` or `private-data` (host Cargo + cached target directory) while
+dependencies remain in Compose.
 
 ## Testing recovery locally
 

@@ -46,7 +46,7 @@ apps/
   private-market-data/ private.reports consumer + authenticated private WS
                      (implementation reference: apps/private-market-data/README.md)
 docs/                system design, component internals, client API, local dev
-compose.yaml         local Kafka + S3 + Kafka UI dev dependencies
+compose.yaml         local Kafka + S3 + Kafka UI + optional app containers
 scripts/dev.sh       local dev lifecycle helper
 scripts/e2e.sh       isolated full-stack E2E runner
 tests/e2e/           ignored E2E scenarios (manual/release workflow)
