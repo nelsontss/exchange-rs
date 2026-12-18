@@ -8,15 +8,21 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+argon2 = "0.6"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
+ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
 exchange-api = { path = "crates/exchange-api" }
+exchange-auth = { path = "crates/exchange-auth" }
 exchange-domain = { path = "crates/exchange-domain" }
 exchange-proto = { path = "crates/exchange-proto" }
 futures-util = "0.3"
+getrandom = "0.3"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 matching-engine-rs = "0.2.0"
 object_store = { version = "0.14", features = ["aws"] }
 orderbook-l2 = "0.1.1"
@@ -26,6 +32,7 @@ rdkafka = "0.40"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 protoc-bin-vendored = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -38,6 +45,7 @@ tonic-reflection = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 
 url = "2"
 
