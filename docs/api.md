@@ -16,8 +16,10 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
   `next_cursor`) are strings. Clients use `request_id` for retries and the
   venue-assigned `order_id` for all later operations; there are no
   client-chosen order ids in v1.
-- **Offsets** are non-negative JSON integers, per symbol, contiguous, and
-  increase by one per market-data record.
+- **Offsets** are non-negative JSON integers, per symbol, generated contiguously
+  and increasing by one per projected market-data record. Event publication is
+  best-effort, so a live consumer may observe an offset gap after dropped Kafka
+  publication; refetch the REST book snapshot to resynchronize.
 - **Timestamps** (`ts`) are RFC 3339 in UTC with microseconds, e.g.
   `"2026-12-14T12:00:00.123456Z"`.
 - **Order entry is REST.** Fills, cancels and rejects are pushed on the private
@@ -247,8 +249,10 @@ terminal. A new `request_id` against a terminal order returns
 }
 ```
 
-`offset` is the per-symbol market-data offset the snapshot reflects. Pass it as
-`after` when subscribing on the market WebSocket to continue without a gap.
+`offset` is the per-symbol market-data offset the snapshot reflects. The public
+WebSocket is a live-only stream from subscribe time, so fetch the snapshot and
+remember its offset; events are also offset-tagged so clients can correlate
+state.
 `depth` defaults to 20 and is capped at 100; each side is truncated to it.
 
 ### 4.7 Health
@@ -258,7 +262,8 @@ authentication.
 
 ## 5. Public market-data WebSocket
 
-`wss://api.exchange.local/v1/ws/market`. No authentication in v1.
+`wss://api.exchange.local/v1/ws/market`. No authentication in v1. This is a
+live-only event stream; snapshots come from `GET /v1/book/{symbol}`.
 
 ### 5.1 Client operations
 
@@ -269,25 +274,27 @@ Subscribe to channels for a symbol:
   "op": "subscribe",
   "id": "sub-1",
   "symbol": "BTC-USD",
-  "channels": ["book", "trades"],
-  "depth": 20,
-  "after": 1042
+  "channels": ["book", "trades"]
 }
 ```
 
 - `channels`: subset of `book`, `trades`.
-- `depth`: for `book` snapshots; default 20, max 100.
-- `after`: optional last offset seen. For `book`, if `after` is within
-  retention the server sends deltas from `after + 1`; otherwise it sends a
-  fresh snapshot and continues from its offset. For `trades`, if `after` is
-  within retention the server replays trades after it; otherwise it sends a
-  `gap` message and continues from the current offset.
+- Subscriptions receive public events consumed from that point onward. There is
+  no snapshot push, no `after` replay and no gap/resync message on the stream.
+  Fetch `GET /v1/book/{symbol}` separately for book state; events between the
+  REST snapshot and WS subscription are not replayed.
+- `book` receives `delta` messages; `trades` receives `trade` messages. A
+  connection subscribed to both receives every public event in offset order.
+- Maximum 100 subscriptions per connection; idle connections close after 60
+  seconds without a message/ping.
 
 Unsubscribe:
 
 ```json
 { "op": "unsubscribe", "id": "sub-2", "symbol": "BTC-USD", "channels": ["trades"] }
 ```
+
+Omitting `channels` removes the whole subscription.
 
 Ping:
 
@@ -297,21 +304,7 @@ Ping:
 
 ### 5.2 Server messages
 
-Book snapshot (sent on subscribe to `book`, or on resync):
-
-```json
-{
-  "type": "snapshot",
-  "symbol": "BTC-USD",
-  "channel": "book",
-  "offset": 1042,
-  "bids": [["100.50", "5.0"]],
-  "asks": [["100.51", "3.0"]],
-  "ts": "2026-12-14T12:00:00.123456Z"
-}
-```
-
-Book delta:
+Book delta (from `LevelChanged` records):
 
 ```json
 {
@@ -320,16 +313,28 @@ Book delta:
   "channel": "book",
   "offset": 1043,
   "changes": [
-    { "side": "buy", "price": "100.50", "quantity": "4.0" },
-    { "side": "sell", "price": "100.51", "quantity": "0" }
+    { "side": "buy", "price": "100.50", "quantity": "4.0" }
   ],
+  "ts": "2026-12-14T12:00:00.123456Z"
+}
+```
+
+Top-of-book delta (from `BboChanged` records):
+
+```json
+{
+  "type": "delta",
+  "symbol": "BTC-USD",
+  "channel": "book",
+  "offset": 1044,
+  "changes": [],
   "bbo": { "bid": ["100.50", "4.0"], "ask": null },
   "ts": "2026-12-14T12:00:00.123456Z"
 }
 ```
 
-`quantity: "0"` removes the level. `bbo` is the top of book after the change,
-with `null` for an empty side.
+`quantity: "0"` removes the level. `bbo` is present on BBO-change deltas; plain
+level-change deltas contain only `changes`.
 
 Trade:
 
@@ -346,12 +351,6 @@ Trade:
 }
 ```
 
-Gap (resume not possible for `trades`):
-
-```json
-{ "type": "gap", "symbol": "BTC-USD", "channel": "trades", "from": 1000, "to": 1043 }
-```
-
 Pong and error:
 
 ```json
@@ -361,15 +360,14 @@ Pong and error:
 
 Guarantees:
 
-- Offsets within a symbol are contiguous and strictly increasing across
-  `snapshot`, `delta` and `trade`.
-- A `book` subscriber receives `snapshot` at offset `N`, then deltas `N+1`,
-  `N+2`, …; there is no gap.
-- A gap means the subscriber fell behind the retention window or the connection
-  was too slow; resubscribe to resync.
-- A slow consumer is disconnected with `1013` (`slow_consumer`). The client
-  resubscribes and gets a fresh snapshot.
-- Market-data messages are public: no participant or order ids.
+- Public event offsets are strictly increasing per connection; channel-filtered
+  subscriptions receive only that channel's event offsets.
+- Public market-data messages never expose participant, request, order or fill
+  ids.
+- Public event publication is best-effort; dropped records appear as offset
+  gaps. Reconnect/refetch `GET /v1/book/{symbol}` to resynchronize the book.
+- A slow consumer is disconnected with `1013` (`slow_consumer`); reconnect and
+  refetch `GET /v1/book/{symbol}` if needed.
 
 ## 6. Private WebSocket
 
@@ -478,7 +476,9 @@ Order finished:
 - On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`
   and `GET /v1/fills` from the last cursor you processed; then consume the live
   stream. Overlapping reports are expected; dedupe by `event_id` and
-  `fill_id`.
+  `fill_id`. Private report publication is best-effort (bounded retries, then
+  dropped); persisted queryable report resources will back REST reconciliation
+  in a future slice.
 - The stream carries `ack`, `reject` and `cancel_ack` for commands submitted
   over REST. A REST caller that already has the HTTP response may ignore `ack`
   and `cancel_ack`; they exist so a WebSocket-first client can observe the same

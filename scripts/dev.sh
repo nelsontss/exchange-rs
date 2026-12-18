@@ -6,6 +6,7 @@ cd "$ROOT"
 
 ENV_FILE="$ROOT/apps/engine-pod/dev.env"
 GATEWAY_ENV_FILE="$ROOT/apps/order-gateway/dev.env"
+MARKET_DATA_ENV_FILE="$ROOT/apps/market-data/dev.env"
 
 usage() {
   cat <<'EOF'
@@ -16,6 +17,7 @@ Commands:
   deps-up     Start dependencies and initialize topics/bucket
   pod         Run engine-pod via Cargo against local dependencies
   gateway     Run order-gateway via Cargo against the local pod
+  market-data Run public market-data service via Cargo against local pod/Kafka
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
@@ -32,6 +34,12 @@ Host order-gateway defaults:
   ORDER_GATEWAY_ADDR=127.0.0.1:8081
   ORDER_GATEWAY_POD_URL=http://127.0.0.1:50051
   ORDER_GATEWAY_SYMBOLS=BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001
+
+Host market-data defaults:
+  MARKET_DATA_ADDR=127.0.0.1:8082
+  MARKET_DATA_ENGINE_URL=http://127.0.0.1:50051
+  MARKET_DATA_KAFKA_BROKERS=127.0.0.1:9092
+  MARKET_DATA_KAFKA_TOPIC=market.events
 EOF
 }
 
@@ -74,6 +82,15 @@ configure_gateway_env() {
   export ORDER_GATEWAY_POD_URL="${ORDER_GATEWAY_POD_URL:-http://127.0.0.1:50051}"
   export ORDER_GATEWAY_DEV_PARTICIPANT="${ORDER_GATEWAY_DEV_PARTICIPANT:-dev}"
   export ORDER_GATEWAY_SYMBOLS="${ORDER_GATEWAY_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
+}
+
+configure_market_data_env() {
+  load_env_defaults "$MARKET_DATA_ENV_FILE"
+  export MARKET_DATA_ADDR="${MARKET_DATA_ADDR:-127.0.0.1:8082}"
+  export MARKET_DATA_ENGINE_URL="${MARKET_DATA_ENGINE_URL:-http://127.0.0.1:50051}"
+  export MARKET_DATA_KAFKA_BROKERS="${MARKET_DATA_KAFKA_BROKERS:-127.0.0.1:9092}"
+  export MARKET_DATA_KAFKA_TOPIC="${MARKET_DATA_KAFKA_TOPIC:-market.events}"
+  export MARKET_DATA_SYMBOLS="${MARKET_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 
 deps_up() {
@@ -121,6 +138,10 @@ case "$command" in
   gateway)
     configure_gateway_env
     exec cargo run -p order-gateway
+    ;;
+  market-data)
+    configure_market_data_env
+    exec cargo run -p market-data
     ;;
   topics)
     require_docker

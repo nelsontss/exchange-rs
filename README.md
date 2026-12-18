@@ -10,8 +10,11 @@ segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
 node-loss fallback plus public `market.events` and private `private.reports`
 projection per symbol. `order-gateway` exposes a basic REST scaffold
 (`POST /v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`)
-against one pod; OAuth/pod selection, private WebSocket consumers and the other
-apps are still future work.
+against one pod. `market-data` is the public-only service: it consumes
+`market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
+snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
+`/v1/ws/market`. OAuth/pod selection, private WebSocket consumers and the
+other apps are still future work.
 
 For local development with Kafka, S3-compatible checkpoints and Kafka UI, see
 [docs/local-dev.md](docs/local-dev.md):
@@ -35,6 +38,8 @@ apps/
                      (implementation reference: apps/engine-pod/README.md)
   order-gateway/     REST order-entry edge over engine-pod gRPC
                      (implementation reference: apps/order-gateway/README.md)
+  market-data/       public Kafka consumer, lazy REST book snapshots + live WS
+                     (implementation reference: apps/market-data/README.md)
 docs/                system design, component internals, client API, local dev
 compose.yaml         local Kafka + S3 + Kafka UI dev dependencies
 scripts/dev.sh       local dev lifecycle helper
@@ -60,18 +65,20 @@ Checkpoints are written to `ENGINE_POD_CHECKPOINT_URL` (default
 `file://<data_dir>/checkpoints`; use an S3-compatible URL such as
 `s3://bucket/prefix` with object-store environment credentials for node-loss
 durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000,
-and only once all records through the checkpoint are Kafka-acknowledged when
-Kafka is enabled).
+and only once all WAL records through the checkpoint are acknowledged by the
+WAL projector when Kafka is enabled).
 
 Set `ENGINE_POD_KAFKA_BROKERS` to enable Kafka; `ENGINE_POD_KAFKA_TOPIC`
 defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
 `market.events` and `ENGINE_POD_KAFKA_PRIVATE_TOPIC` to `private.reports`.
-WAL records are binary frames keyed by symbol; market events are public-safe
-protobuf records with contiguous public offsets; private reports carry
-per-participant order/report fields with deterministic event ids. Kafka records
-are at-least-once (dedupe public by offset, private by event id, WAL by
-`symbol_seq`). Without brokers configured the pod runs local-only (no
-projectors / Kafka fallback).
+WAL records are binary frames keyed by symbol and are at-least-once
+(dedupe/recover by `symbol_seq`). Market events are public-safe protobuf records
+with generated contiguous public offsets; private reports carry per-participant
+order/report fields with deterministic event ids. Event projection is
+best-effort: the Event Projector retries publishes with bounded attempts and
+drops on exhaustion; snapshots/public re-seeding and future persisted private
+report resources cover loss. Without brokers configured the pod runs local-only
+(no projectors / Kafka fallback).
 With Kafka enabled, a missing local WAL directory on startup triggers
 node-loss fallback from the checkpoint object + Kafka tail; retention gaps or
 an unavailable broker on that path refuse startup.
@@ -82,8 +89,9 @@ an unavailable broker on that path refuse startup.
 GTC, post-only, IOC and FOK, synchronous per-command event collection
 (`submit_with_events`/`submit_to`, `cancel_with_events`/`cancel_to`) in addition
 to the ordered broadcast event stream, a read-only L2 book, and in-memory
-checkpoint/restore. The exchange-rs Event Projector uses the synchronous
-collection API so no single-command sweep can overrun a broadcast ring.
+checkpoint/restore. The exchange-rs symbol actor projects events using the
+synchronous collection API so no single-command sweep can overrun a broadcast
+ring.
 
 It deliberately has no persistence, accounts, balances, fees, risk or
 networking. Those are this repository's problem, if the use cases need them.

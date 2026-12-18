@@ -22,6 +22,7 @@ WebSocket consumers are future apps.
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
 | `order-gateway` | `cargo run -p order-gateway` via `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
+| `market-data` | `cargo run -p market-data` via `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
 idempotent producer, topic retention/fallback) and the S3 API through
@@ -44,6 +45,7 @@ Other lifecycle commands:
 ./scripts/dev.sh deps-up    # Kafka, S3, Kafka UI, topics/bucket only
 ./scripts/dev.sh pod        # pod via Cargo against running dependencies
 ./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
+./scripts/dev.sh market-data # public market-data REST/WS service against local pod/Kafka
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
@@ -86,6 +88,30 @@ temporary config in `apps/order-gateway/dev.env`; pod selection is a single
 `ORDER_GATEWAY_POD_URL`. Cancel requests include `symbol` because order ids are
 assigned per symbol. Successful submit/cancel responses contain order terms and
 omit timestamps in this slice.
+
+## Public market-data service
+
+Start the service against the local pod and Kafka:
+
+```sh
+./scripts/dev.sh market-data
+```
+
+Fetch a lazy public book snapshot (first call seeds from engine-pod gRPC):
+
+```sh
+curl -sS 'http://127.0.0.1:8082/v1/book/BTC-USD?depth=20'
+```
+
+Connect a WebSocket client to `ws://127.0.0.1:8082/v1/ws/market` and send:
+
+```json
+{ "op": "subscribe", "id": "sub-1", "symbol": "BTC-USD", "channels": ["book", "trades"] }
+```
+
+The WebSocket is live-only: no snapshot push or `after` replay; subscriptions
+work even before the symbol book is loaded. REST book snapshot endpoints are
+loaded lazily per symbol. See [components/market-data.md](components/market-data.md).
 
 ## What you can inspect
 
@@ -142,7 +168,9 @@ Shared pod defaults live in
 [`apps/engine-pod/dev.env`](../apps/engine-pod/dev.env) and are loaded by
 Compose's `engine-pod` service and by `scripts/dev.sh pod`. Gateway defaults
 live in [`apps/order-gateway/dev.env`](../apps/order-gateway/dev.env) and are
-loaded by `scripts/dev.sh gateway`. Caller environment variables override them.
+loaded by `scripts/dev.sh gateway`. Market-data defaults live in
+[`apps/market-data/dev.env`](../apps/market-data/dev.env) and are loaded by
+`scripts/dev.sh market-data`. Caller environment variables override them.
 
 Host-run pod defaults applied by `scripts/dev.sh`:
 
@@ -155,6 +183,29 @@ Host-run pod defaults applied by `scripts/dev.sh`:
 | `ENGINE_POD_CHECKPOINT_INTERVAL` | `100` |
 | `ENGINE_POD_KAFKA_BROKERS` | `127.0.0.1:9092` |
 | `AWS_ENDPOINT_URL_S3` | `http://127.0.0.1:4566` |
+
+Host-run gateway defaults:
+
+| Variable | Value |
+| --- | --- |
+| `ORDER_GATEWAY_ADDR` | `127.0.0.1:8081` |
+| `ORDER_GATEWAY_POD_URL` | `http://127.0.0.1:50051` |
+| `ORDER_GATEWAY_DEV_PARTICIPANT` | `dev` |
+| `ORDER_GATEWAY_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
+| `ORDER_GATEWAY_REQUEST_TIMEOUT_MS` | `5000` |
+
+Host-run market-data defaults:
+
+| Variable | Value |
+| --- | --- |
+| `MARKET_DATA_ADDR` | `127.0.0.1:8082` |
+| `MARKET_DATA_ENGINE_URL` | `http://127.0.0.1:50051` |
+| `MARKET_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` |
+| `MARKET_DATA_KAFKA_TOPIC` | `market.events` |
+| `MARKET_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
+| `MARKET_DATA_SLOW_QUEUE` | `256` |
+| `MARKET_DATA_MAX_SUBSCRIPTIONS` | `100` |
+| `MARKET_DATA_IDLE_TIMEOUT_SECONDS` | `60` |
 
 Container-only overrides in Compose use service hostnames
 (`kafka:29092`, `http://s3:4566`), `0.0.0.0:50051`, and a named data volume.
@@ -221,21 +272,25 @@ run Kafka fallback.
 ```
 
 It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3,
-initializes topics/bucket, builds the debug `engine-pod` and `order-gateway`
-binaries, then runs one sequential scenario covering:
+initializes topics/bucket, builds the debug `engine-pod`, `order-gateway` and
+`market-data` binaries, then runs sequential scenarios covering:
 
 - gateway `GET /v1/health` and REST input validation/error mapping,
 - submit, crossing fill and cancel through REST → gRPC → WAL,
 - `engine.wal.commands`, `market.events` and `private.reports` Kafka projections,
 - S3 checkpoint upload,
 - normal pod restart via checkpoint + local WAL tail,
-- node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data.
+- node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data,
+- public market-data lazy REST snapshot via engine-pod gRPC +
+  live-only WebSocket delta/trade streaming, including unloaded-symbol
+  subscriptions, ping/pong, errors and market-data restart.
 
-The E2E pod/gateway listen on alternate ports (`50061`/`18081`) but still use
-the Compose Kafka/S3 host ports (`9092`/`4566`); stop the normal local dev stack
-first if it is running. The script resets the isolated E2E volumes and
-`.dev/e2e` state and tears them down on exit. With images and build cache warm
-the scenario runs in about 10–20 seconds; cold image pulls/builds take longer.
+The E2E pod/gateway/market-data instances listen on alternate ports (`50061`/
+`50063`, `18081`, `18086`/`18087`) but still use the Compose Kafka/S3 host
+ports (`9092`/`4566`); stop the normal local dev stack first if it is running.
+The script resets the isolated E2E volumes and `.dev/e2e` state and tears them
+down on exit. With images and build cache warm the scenarios run in roughly
+15–25 seconds; cold image pulls/builds take longer.
 
 E2E is not part of `cargo test --workspace` or normal PR CI. The
 `.github/workflows/e2e.yml` workflow runs it on manual dispatch, release

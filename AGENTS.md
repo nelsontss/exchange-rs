@@ -50,19 +50,22 @@ crates/               reusable library crates
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
 apps/                 deployable binaries (one process per app)
-  engine-pod/         symbol actors with WAL around the matching engine + gRPC service
+  engine-pod/         symbol actors with WAL around the matching engine + gRPC services
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
+  market-data/        public-only market.events consumer + REST snapshot + live WS
 tests/
-  e2e/                ignored full-stack E2E crate (gateway + pod + Kafka + S3)
+  e2e/                ignored full-stack E2E crate (gateway + pod + market-data + Kafka + S3)
 docs/                 system design and client API
 ```
 
-Current state: `exchange-domain`, `exchange-proto`, `engine-pod` and
-`order-gateway` exist.
+Current state: `exchange-domain`, `exchange-proto`, `engine-pod`,
+`order-gateway` and `market-data` exist.
 `engine-pod` has a transport-free `Pod` that routes each symbol to its own
-actor thread and bounded mailbox; each actor exclusively owns a `SymbolEngine`
-(matching engine + order registry) and a segmented per-symbol WAL. Commands
-are batched, appended and fsynced before apply, then acked. On checkpoint
+actor thread and bounded mailbox; each actor exclusively owns a `MatchingSymbolEngine`
+(the `SymbolEngine` impl: matching engine + order registry) and a segmented per-symbol WAL. Each command is
+sequenced, appended to the per-symbol WAL and fsynced before apply, then acked
+(group commit is a future optimization if fsync throughput becomes a
+bottleneck). On checkpoint
 intervals the actor rotates the WAL segment, hands an immutable state snapshot
 to an in-process async Snapshotter, and keeps serving; the Snapshotter uploads
 a versioned/CRC checkpoint to object storage (`object_store`: S3-compatible or
@@ -77,23 +80,38 @@ startup (missing local symbol WAL dir) recovery loads the checkpoint and
 replays Kafka records after its stored `{topic, partition, offset}` (or from
 sequence 1 when there is no checkpoint), materializing the tail into fresh
 local WAL. Kafka outages pause checkpoints/trimming and grow WAL; matching
-continues. An in-process shadow `SymbolEngine` Event Projector per symbol replays committed
-WAL commands via `matching-engine-rs` 0.2 synchronous event collection
-(`submit_with_events`/`cancel_with_events`) and projects public-safe engine
-events (Trade/LevelChanged/BboChanged, contiguous public offset) to
-`market.events` and per-participant private reports
-(Ack/Reject/CancelAck/Fill/Done, deterministic event ids) to `private.reports`; checkpoints require both WAL and event projectors to be
-acknowledged through the barrier. The Event Projector keeps one pending batch
-and retries Kafka failures without re-applying the shadow state; fatal
-projection errors are logged via `tracing` and stop checkpoints/trimming but do
-not stop matching. Operational/projection errors are never written to the WAL;
-WAL records contain business commands only. The gRPC
+continues. The authoritative symbol actor applies committed commands with
+`matching-engine-rs` 0.2 synchronous event collection
+(`submit_collecting`/`cancel_collecting`) and projects public-safe events
+(Trade/LevelChanged/BboChanged, contiguous generated public offset) and
+per-participant private reports (Ack/Reject/CancelAck/Fill/Done, deterministic
+event ids) in-process during live apply and recovery replay. A per-symbol async
+Event Projector receives those batches over a bounded fire-and-forget channel
+and publishes them to `market.events`/`private.reports`, retrying with backoff
+up to a bounded attempt limit and dropping on exhaustion. Event projections are
+best-effort: checkpoints and WAL trimming wait only for the WAL Projector
+(`shipped_seq >= last_seq`); Kafka event/WAL loss on the WAL path still pauses
+checkpoints and grows WAL. Public snapshots are computed on demand by the actor at a command boundary
+(authoritative `SymbolEngine` book + `latest_command_seq` + actor
+`public_offset`) and bundled into one `PublicBookSnapshot` response; snapshot
+requests go through a request/reply channel to the actor, which exclusively
+owns the engine and `EventProjection` with no mutex on the matching path.
+Operational/projection errors are never written to the WAL; WAL records contain
+business commands only. The gRPC
 `SymbolService` adapter exposes unary `SubmitOrder`/`CancelOrder`, uses
 non-blocking mailbox `try_send`, and returns `Overloaded` when a symbol's
 mailbox is full. `order-gateway` is a basic REST scaffold (`POST /v1/orders`,
 `POST /v1/orders/{order_id}/cancel` with `symbol` in the body, `GET
 /v1/health`) targeting one pod URL, with temporary dev participant/header and
 symbol tick/lot config, decimal-string conversion and pod error mapping.
+`market-data` is a public-only read service consuming best-effort
+`market.events`: it lazily seeds `orderbook-l2` books via engine-pod
+`MarketDataService.GetBookSnapshot` (authoritative `SymbolEngine` book + WAL
+`latest_command_seq` + actor `last_offset`) on `GET /v1/book/{symbol}`, serves
+cached snapshots from memory, and streams live-only public `delta`/`trade`
+WebSocket events on `/v1/ws/market` (unloaded symbols work; dropped events
+surface as offset gaps and re-seed on snapshot; no snapshot push/`after`
+replay; slow consumers close `1013`).
 Idempotency table, OAuth/pod selection, presence-based private report
 routing/WS gateway, and epoch fencing are still future work. New apps and
 crates should be added only when their first slice is actually being built.
@@ -123,6 +141,7 @@ cargo fmt --all
 cargo run -p engine-pod
 ./scripts/dev.sh up          # local Kafka + S3 + Kafka UI + pod (Docker required)
 ./scripts/dev.sh gateway     # local order-gateway REST scaffold
+./scripts/dev.sh market-data # local public market-data REST/WS service
 ./scripts/e2e.sh             # full-stack ignored E2E (Docker Kafka/S3 + real binaries)
 ```
 

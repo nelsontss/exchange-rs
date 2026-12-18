@@ -109,9 +109,10 @@ temporary boundaries:
 
 Reports are a Kafka projection, not an RPC return stream:
 
-- Producer: per-symbol Event Projector writes `private.reports` keyed by
-  `participant:symbol`, with deterministic `event_id`/`fill_id`, ordering per
-  participant/symbol, and at-least-once delivery.
+- Producer: the symbol actor projects private reports and the per-symbol Event
+  Projector publishes `private.reports` best-effort, keyed by
+  `participant:symbol`, with deterministic `event_id`/`fill_id` and ordering
+  per participant/symbol (bounded retries then drop on exhaustion).
 - Consumer: private WS gateway/report router consumes `private.reports`, adds
   target participant-only information, dedupes, and pushes live `api.md` JSON
   over the authenticated WS.

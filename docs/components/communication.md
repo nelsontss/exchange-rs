@@ -110,9 +110,11 @@ Backpressure propagates differently on each plane:
   mailbox space, so a hot symbol cannot stall the RPC stream or other symbols.
 - **Actor isolation:** the actor performs only local WAL append/fsync/apply,
   then replies. It never awaits network, Kafka or object-store I/O.
-- **Projection plane (pod → Kafka):** each per-symbol projector keeps one
-  pending batch in memory and retries with backoff on failure. Kafka lag pauses
-  checkpoints and WAL trimming (WAL grows) while matching continues.
+- **Projection plane (pod → Kafka):** the per-symbol WAL Projector retries
+  indefinitely and pauses checkpoints/WAL trimming on failure (WAL grows) while
+  matching continues. The Event Projector is best-effort: actor-projected event
+  batches flow through a bounded fire-and-forget channel, retry with backoff up
+  to a bounded attempt limit, and drop on exhaustion.
 - **Client delivery (Kafka → edge):** private reports are consumed by the
   order/private WS gateway, deduped and filtered to live connections; slow
   public WebSocket consumers are disconnected (`1013`) and resubscribe for a
@@ -128,11 +130,14 @@ Backpressure propagates differently on each plane:
   merges by `(ts, pod, symbol_seq)`.
 - **Kafka ordering:** `market.events` and `engine.wal.commands` are keyed by
   `symbol`; `private.reports` is keyed by `participant:symbol`, ordering reports
-  per participant and symbol. Producers use `acks=all` and idempotence;
-  retries/restarts are at-least-once, deduped by sequence/offset/event id.
+  per participant and symbol. Producers use `acks=all` and idempotence. WAL
+  shipping is at-least-once (dedupe/recover by `symbol_seq`); public market
+  events and private reports are best-effort projections (bounded retries then
+  drop), so consumers tolerate offset/event gaps.
 - **Derived identities:** private `event_id` and `fill_id` are deterministic;
-  public `offset` is contiguous per symbol and checkpointed as
-  `last_public_offset`.
+  public `offset` is generated contiguously per symbol (checkpointed as
+  `last_public_offset`), but dropped best-effort records can leave gaps in the
+  delivered Kafka stream.
 - **Epoch fencing (future):** commands and produced records will carry the
   epoch the sender believes owns the symbol. A pod refuses stale epochs with a
   typed `StaleEpoch` rejection, and produce/fallback paths are fenced so an old

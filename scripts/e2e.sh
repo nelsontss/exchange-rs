@@ -59,8 +59,8 @@ compose up -d --wait kafka s3
 compose run --rm --no-deps kafka-init
 compose run --rm --no-deps s3-init
 
-echo "Building engine-pod and order-gateway..."
-cargo build --locked -p engine-pod -p order-gateway
+echo "Building engine-pod, order-gateway and market-data..."
+cargo build --locked -p engine-pod -p order-gateway -p market-data
 
 export E2E_BIN_DIR="$ROOT/target/debug"
 export E2E_WORK_DIR="$WORK_DIR"
@@ -70,4 +70,4 @@ export E2E_POD_ADDR="${E2E_POD_ADDR:-127.0.0.1:50061}"
 export E2E_GATEWAY_ADDR="${E2E_GATEWAY_ADDR:-127.0.0.1:18081}"
 
 echo "Running E2E tests..."
-cargo test -p e2e-tests --test full_stack -- --ignored --test-threads=1 --nocapture
+cargo test -p e2e-tests --tests -- --ignored --test-threads=1 --nocapture

@@ -1,133 +1,169 @@
-# Market data and consumers — architectural internals
+# Market-data service and consumers — architectural internals
 
-Status: designed; engine-pod already produces the public/private topics and
-WAL command log. Book builders, public WebSocket gateways, charts, archive and
-replay apps are future work.
+Status: public `market-data` service implemented in `apps/market-data`
+(lazy REST book snapshots via engine-pod gRPC + live-only public WebSocket
+event stream). Consumers such as archive, charts/analytics and replay/audit
+tools are design-only future apps. Private reports remain separate on
+`private.reports` and the order/private gateway.
 
-## Dataflow architecture
+## Boundaries and responsibility
 
-```mermaid
-flowchart LR
-    subgraph POD["Engine pods"]
-        EP["Event Projector (shadow SymbolEngine)"]
-        WP["WAL Projector"]
-    end
+`market-data` is a public-only read-side service, not a command gateway:
 
-    subgraph KAFKA["Kafka"]
-        EV[("market.events<br/>key = symbol · public")]
-        PR[("private.reports<br/>key = participant:symbol")]
-        WC[("engine.wal.commands<br/>key = symbol · WAL frames")]
-    end
+- consumes `market.events` from Kafka,
+- lazily materializes public L2 books from engine-pod snapshots for REST
+  `GET /v1/book/{symbol}`,
+- fans out live public events to `/v1/ws/market` subscribers,
+- never consumes `private.reports`, never authenticates clients and never
+  sends commands to engine pods.
 
-    BB["Book builders<br/>L2 state per symbol"] --> WS["Public market-data WS gateways"]
-    WS --> C["Market data clients"]
-    EV --> BB
-    EV --> CH["Charts / analytics"]
-    EV --> AR["Archive consumer"] --> COLD[("Cold DB")]
-    EV --> RP["Replay / audit tools"]
-    PR --> PG["Order/private WS gateway or report router"] --> PC["Private clients"]
-    PR -.->|"ACL-controlled"| RP
-    WC -.->|"node-loss recovery"| EP
-    WC --> RP
+The engine-pod gRPC snapshot is used only on the first snapshot request for an
+unloaded symbol, not per client snapshot after load and never for WebSocket
+fan-out.
 
-    EP --> EV
-    EP --> PR
-    WP --> WC
-```
-
-## Public event stream architecture
-
-`market.events` is an at-least-once, per-symbol ordered public projection:
-
-- Partition key = `symbol`; one Kafka partition per symbol maps consumer
-  parallelism to symbol independence (no cross-symbol ordering).
-- Value: protobuf `MarketEventEnvelope`:
-  - `offset` — contiguous per-symbol public market-data offset,
-  - `command_seq` — originating WAL command sequence,
-  - `ts_micros`, `symbol`,
-  - `kind`: `Trade {price_ticks, quantity_lots, taker_side}`,
-    `LevelChanged {side, price_ticks, quantity_lots}`,
-    `BboChanged {bid: Option<BookLevel>, ask: Option<BookLevel>}`.
-- Public-safe by schema: **no participant, request, client or order ids**.
-  Engine `Fill` becomes a public `Trade`; engine `Accepted`/`Rested` are
-  internal lifecycle only and do not appear publicly; private reports live on
-  `private.reports` with separate ACLs.
-- `offset` is the public per-symbol record sequence and is persisted in
-  checkpoints (`last_public_offset`). Kafka partition offsets are the
-  transport/resume position for consumers; do not confuse the two.
-- Producer retries/restarts can duplicate records; consumers apply the rule
-  `ignore offset <= last_applied`, require `offset == last_applied + 1` for
-  normal progress, and treat gaps as resync triggers.
-
-## Book builder and public WebSocket architecture
-
-A book builder consumes one or more symbol partitions and maintains per-symbol
-L2 state:
+## Runtime topology
 
 ```text
-consume market.events (partition = symbol)
-  snapshot/backfill state at offset O
-  apply LevelChanged/BboChanged deltas in offset order
-  aggregate Trade records for trade channel
-  periodically snapshot state for fast subscriber catch-up
-  detect gaps/retention loss → resync/rebuild
+engine-pod SymbolActor / SymbolEngine snapshot state
+        │  GetBookSnapshot(symbol) -> book + latest_command_seq + last_offset
+        ▼
+market-data process
+  ├─ Kafka consumer (all partitions assigned at end offsets on boot)
+  │    ├─ dedupe by public offset per symbol
+  │    ├─ always fans out live events to WS subscribers
+  │    └─ applies events to loaded books / buffers while loading
+  ├─ REST GET /v1/book/{symbol}?depth=20  -> lazy gRPC snapshot + local book
+  ├─ WS GET /v1/ws/market                 -> live-only delta/trade/pong/error
+  └─ GET /v1/health
 ```
 
-Public WebSocket gateways serve `api.md` §5:
+## Book projection and lazy loading
 
-- On `subscribe` with channels `book`/`trades`, optional `depth`, optional
-  `after`: if `after` is within retained offsets, send deltas/trades after it;
-  otherwise send fresh `snapshot` (book) or `gap` (trades) and continue from
-  current offset.
-- Guarantees: per-symbol offsets are contiguous and strictly increasing across
-  `snapshot`/`delta`/`trade` seen by a subscriber; a book subscriber gets
-  snapshot at `N` then deltas `N+1…` without gaps. A gap means retention/slow
-  consumer; resubscribe for a fresh snapshot.
-- Public WS messages never expose participant or order IDs, even though
-  internal WAL commands/private reports carry them.
-- **Offset framing for public WS:** lifecycle reports live on
-  `private.reports`; public WS offsets must be contiguous for messages actually
-  sent on the public subscription. The book builder owns mapping public event
-  offsets into subscriber-visible offset progress; it must not leave holes for
-  records that are not emitted publicly.
-- Slow consumer policy: bounded per-connection queue; overflow closes with
-  `1013` (`slow_consumer`), client resubscribes for a fresh snapshot.
+- Behind the REST snapshot endpoint each symbol has a state machine:
+  ```text
+  Unloaded ──GET /v1/book──▶ Loading ──gRPC snapshot + buffer drain──▶ Ready
+     ▲                                                                    │
+     └──────────────────── offset gap / invalid event ───────────────────┘
+  ```
+- Books use `orderbook_l2::OrderBook<i64, u64>`:
+  - `LevelChanged` → `set_level(side, price_ticks, quantity_lots)`; zero removes.
+  - `Trade` / `BboChanged` advance offset without changing L2 levels.
+- The Kafka consumer starts at boot assigned to all `market.events` partitions
+  at their current end offsets (manual assignment, no committed offsets,
+  one replica consumes all symbols). It must be active before HTTP/WS accepts
+  traffic so no post-subscribe event is missed.
+- For an `Unloaded` symbol, events are still forwarded to WS subscribers; they
+  are not retained for the book. First REST GET:
+  1. single-flight per symbol via `load_lock`; mark `Loading`; clear pending;
+  2. call engine-pod `MarketDataService.GetBookSnapshot(symbol)` returning:
+     - `latest_command_seq` (WAL `symbol_seq` from `SymbolEngine`),
+     - `last_offset` (generated public `market.events` offset through that
+       command, tracked by actor event projection),
+     - public L2 bid/ask levels in ticks/lots;
+  3. seed `OrderBook` at `(latest_command_seq, last_offset)`;
+  4. drain events buffered while `Loading`:
+     - ignore `command_seq <= snapshot.latest_command_seq` or
+       `offset <= snapshot.last_offset`,
+     - require `offset == last_offset + 1` for the next applied event,
+     - a gap clears book/pending and retries snapshot up to 3 times, then
+       returns `503 service_unavailable`;
+  5. mark `Ready` and serve REST snapshot.
+- Events consumed for an unloaded symbol already reflect commands `<=` the
+  engine snapshot `latest_command_seq`; they are forwarded live but need not be
+  buffered before `Loading` begins. The gRPC snapshot call happens after
+  entering `Loading`, so any later engine commands (`command_seq > S`) are
+  published after the consumer is already running and buffered while loading.
+- `Ready` books dedupe and require contiguous public offsets; any gap or invalid
+  event marks the book `Gap`, clearing it until the next REST request reloads
+  a fresh snapshot. Because event publication is best-effort, drops appear as
+  offset gaps and are healed by snapshot reload; WS subscribers remain connected
+  and keep receiving live events while a REST symbol is unloaded/gapped.
+- Duplicate Kafka records with `offset <= seen_offset` are ignored globally.
+- History replay (`after`) is intentionally not implemented in this slice; WS
+  is live-only from subscription time.
 
-## Private report stream
+## REST snapshot API
 
-Private reports are strictly separated from public market data:
+`GET /v1/book/{symbol}?depth=20`:
 
-- Topic `private.reports`, key `participant:symbol`, protobuf
-  `PrivateReportEnvelope` (`Ack`/`Reject`/`CancelAck`/`Fill`/`Done`).
-- Ordered per participant/symbol by partition key; deterministic `event_id`
-  and `fill_id` enable dedupe across at-least-once delivery.
-- Consumed by the order/private WS gateway or a presence-aware report router,
-  never by public book builders/charts. ACLs and encryption must isolate it;
-  retention/PII policy is stricter than public market data.
+- no auth; depth 1–100, default 20;
+- response:
+  ```json
+  {
+    "symbol": "BTC-USD",
+    "offset": 1042,
+    "bids": [["100.50", "5.0"]],
+    "asks": [["100.51", "3.0"]],
+    "ts": "..."
+  }
+  ```
+- `offset` is the public offset reflected by the local book;
+- `404 unknown_symbol` for unconfigured symbols; `503 service_unavailable` if
+  engine snapshot/load fails;
+- decimal formatting comes from temporary `MARKET_DATA_SYMBOLS` tick/lot config;
+  the control plane will replace this metadata source later.
+- `GET /v1/health` returns `{"status":"ok","ts":"..."}`.
 
-## Consumer archetypes
+## Public WebSocket: live-only event stream
 
-- **Book builders/public WS:** stateful per-symbol L2 projection; snapshot +
-  delta fan-out; gap detection; slow-consumer disconnect/resync.
-- **Charts/analytics:** stateless/aggregating consumers of `Trade`; compute
-  candles downstream; venue does not compute candles.
-- **Archive:** idempotent history into cold DB keyed by `(symbol, offset)`/
-  event id; commit consumer offsets only after DB write; not a recovery source
-  for engine state. Can consume `private.reports` under strict ACL for audit.
-- **Replay/audit tools:** use `engine.wal.commands` WAL frames (deterministic
-  command replay), `market.events`, and optionally `private.reports` subject
-  to retention/ACL.
+`GET /v1/ws/market` uses axum WebSocket and forwards live public events; no
+book snapshot is pushed and no `after`/replay is supported.
 
-## Retention, ordering and failure
+Client operations:
+- `subscribe {id, symbol, channels}` where channels subset of `book`, `trades`
+- `unsubscribe {id, symbol?, channels?}`
+- `ping {id}` → `pong {id}`
 
-- Kafka retention must cover the checkpoint interval plus maximum tolerated
-  consumer lag. `engine.wal.commands` must use `cleanup.policy=delete` (not
-  compaction) because fallback replay needs every sequential command.
-- Kafka down/lag: engine matching continues; pods retry projections, pause
-  checkpoints/WAL trimming and grow local WAL; market data/reports lag.
-- Consumer lag beyond retention: offset gap; book builder/public WS resyncs
-  from latest snapshot; archive gap is operator-visible; replay uses retained
-  range.
-- Node loss: engine pod recovers checkpoint + Kafka WAL fallback; public
-  consumers independent.
-- Cross-symbol ordering does not exist; audit merges by `(ts, pod, symbol_seq)`.
+Event mapping (independent of whether local book is loaded):
+- `Trade` → `trade` message with decimal price/quantity and `taker_side`
+- `LevelChanged` → `delta { changes: [...], offset, ts }`
+- `BboChanged` → `delta { changes: [], bbo: { bid, ask }, offset, ts }`
+
+Behavior and isolation:
+- A WS subscription works for `Unloaded`, `Loading`, `Ready` and `Gap`
+  symbols; it receives events from subscribe time onward.
+- A connection subscribed to both channels sees all public offsets in order;
+  channel-filtered subscriptions receive that channel's offsets. Multiple
+  public events from one WAL command share `command_seq` but have distinct
+  contiguous public offsets.
+- No participant/request/order/fill ids ever appear in public messages.
+- Limits: max 100 subscriptions per connection, depth validated if supplied
+  (1–100), 60s idle timeout, bounded outbound queue (`MARKET_DATA_SLOW_QUEUE`).
+- Hub fan-out uses `try_send` into each connection queue; on overflow the
+  connection's `SlowSignal` is marked, all its subscriptions drop, and the WS
+  handler sends Close `1013 slow_consumer`.
+- Because WS is live-only, a REST snapshot at offset `N` and a later WS
+  subscribe are not a gapless handoff; clients correlate offsets but must
+  expect events between snapshot and subscribe to be absent. A future slice can
+  add `after`/history or snapshot-versioned streaming if needed.
+
+## Kafka and scaling notes
+
+- Each `market-data` replica consumes all partitions at end offsets on boot;
+  there is no shared consumer group offsetting and no Kafka commit (offset
+  cursor is intentionally live-only per process). On restart, existing book
+  state is dropped and lazily re-seeded via engine snapshot on first REST GET.
+- No offset commits means Kafka retention only needs to cover live events
+  between service boot and consumption; old events are not replayed at boot.
+- Multiple replicas each see the same live stream and maintain independent
+  lazy books; clients may land on any replica. REST snapshot offsets can differ
+  between replicas by lag, and subsequent WS subscriptions on another replica
+  are live-only (no cross-replica gap replay).
+- If production needs gapless snapshot + stream handoff or shared book
+  snapshots, add a durable snapshot store / history buffer or symbol-sharded
+  market-data ownership; this service's modules (`book`, `hub`, `snapshot`)
+  are the extension seam.
+
+## Consumer archetypes (future)
+
+- **Archive:** consume `market.events` (and optionally `private.reports` under
+  ACL) into cold DB; idempotent by `(symbol, offset)`/event id; commit offsets
+  after DB write; not the engine recovery source.
+- **Charts/analytics:** aggregate `Trade` downstream; venue does not compute
+  candles.
+- **Replay/audit tools:** consume `engine.wal.commands`, `market.events` and
+  optionally `private.reports` subject to retention/ACL.
+
+Kafka retention must cover the checkpoint interval plus maximum tolerated
+consumer lag. `engine.wal.commands` uses `cleanup.policy=delete` (not
+compaction) because fallback replay needs every sequential command.
