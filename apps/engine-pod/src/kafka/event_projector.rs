@@ -41,10 +41,29 @@ impl EventProjector {
         if batch.is_empty() {
             return;
         }
+        let mut public_pending = !batch.public_events.is_empty();
+        let mut private_pending = !batch.private_reports.is_empty();
         let mut attempts = 0u32;
-        loop {
+
+        while public_pending || private_pending {
             attempts += 1;
-            match self.publish_once(&batch).await {
+            let result = async {
+                if public_pending {
+                    self.publisher
+                        .publish_public(&self.symbol, &batch.public_events)
+                        .await?;
+                    public_pending = false;
+                }
+                if private_pending {
+                    self.publisher
+                        .publish_private(&self.symbol, &batch.private_reports)
+                        .await?;
+                    private_pending = false;
+                }
+                Ok::<(), KafkaError>(())
+            }
+            .await;
+            match result {
                 Ok(()) => return,
                 Err(error) => {
                     if attempts >= MAX_PUBLISH_ATTEMPTS {
@@ -70,19 +89,5 @@ impl EventProjector {
                 }
             }
         }
-    }
-
-    async fn publish_once(&self, batch: &EventBatch) -> Result<(), KafkaError> {
-        if !batch.public_events.is_empty() {
-            self.publisher
-                .publish_public(&self.symbol, &batch.public_events)
-                .await?;
-        }
-        if !batch.private_reports.is_empty() {
-            self.publisher
-                .publish_private(&self.symbol, &batch.private_reports)
-                .await?;
-        }
-        Ok(())
     }
 }

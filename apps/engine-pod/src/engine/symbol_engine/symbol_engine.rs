@@ -63,8 +63,8 @@ impl MatchingSymbolEngine {
         }
     }
 
-    pub(crate) fn order_metadata(&self, order_id: OrderId) -> Option<OrderMetadata> {
-        self.orders.get(&order_id).cloned()
+    pub(crate) fn order_metadata(&self, order_id: OrderId) -> Option<&OrderMetadata> {
+        self.orders.get(&order_id)
     }
 
     pub(crate) fn submit(&mut self, order: &Order, command_seq: u64) -> SubmitAck {
@@ -299,7 +299,7 @@ impl SymbolEngine for MatchingSymbolEngine {
         MatchingSymbolEngine::engine_sequence(self)
     }
 
-    fn order_metadata(&self, order_id: OrderId) -> Option<OrderMetadata> {
+    fn order_metadata(&self, order_id: OrderId) -> Option<&OrderMetadata> {
         MatchingSymbolEngine::order_metadata(self, order_id)
     }
 

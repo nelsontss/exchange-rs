@@ -66,7 +66,7 @@ pub(crate) trait SymbolEngine: Send + 'static {
     fn engine_sequence(&self) -> u64 {
         0
     }
-    fn order_metadata(&self, _order_id: OrderId) -> Option<OrderMetadata> {
+    fn order_metadata(&self, _order_id: OrderId) -> Option<&OrderMetadata> {
         None
     }
     fn public_book_snapshot(&self) -> BookSnapshot;

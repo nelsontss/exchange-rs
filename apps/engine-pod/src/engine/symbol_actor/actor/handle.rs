@@ -94,7 +94,7 @@ impl SymbolActorHandle {
             None => (None, None),
         };
 
-        let (snapshot_sender, snapshot_receiver) = crossbeam_channel::unbounded();
+        let (snapshot_sender, snapshot_receiver) = crossbeam_channel::bounded(16);
         let (sender, receiver) = crossbeam_channel::bounded(mailbox_capacity);
         let stopped = Arc::new(AtomicBool::new(false));
         let actor_stopped = stopped.clone();
@@ -140,7 +140,7 @@ impl SymbolActorHandle {
     pub(crate) async fn book_snapshot(&self) -> Result<PublicBookSnapshot, BookSnapshotError> {
         let (reply, receiver) = oneshot::channel();
         self.snapshot_sender
-            .send(SnapshotRequest::new(reply))
+            .try_send(SnapshotRequest::new(reply))
             .map_err(|_| BookSnapshotError::Unavailable)?;
         receiver.await.map_err(|_| BookSnapshotError::Unavailable)
     }

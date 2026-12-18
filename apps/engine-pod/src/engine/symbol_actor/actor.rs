@@ -76,7 +76,7 @@ impl<E: SymbolEngine> SymbolActor<E> {
 
     /// Waits for the next actor event after draining queued snapshots/progress.
     fn next_event(&mut self) -> Option<ActorEvent> {
-        while let Ok(request) = self.snapshots.try_recv() {
+        if let Ok(request) = self.snapshots.try_recv() {
             self.reply_snapshot(request);
         }
         while self.progress_wake.try_recv().is_ok() {}
@@ -121,8 +121,7 @@ impl<E: SymbolEngine> SymbolActor<E> {
 
         self.committed_seq.store(self.last_seq, Ordering::Release);
         self.notify.notify_one();
-
-        self.poll_progress()
+        true
     }
 
     fn apply_command(&mut self, command: ActorCommand, record: &WalRecord) -> CommandReply {

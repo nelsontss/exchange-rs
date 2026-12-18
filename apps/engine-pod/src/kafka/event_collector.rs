@@ -112,7 +112,7 @@ impl EventProjection {
                 &order.symbol,
                 private_report_envelope::Kind::Ack(AckReport {
                     request_id: order.request_id.as_str().to_string(),
-                    order: Some(order_info(snapshot.clone())),
+                    order: Some(order_info(snapshot)),
                 }),
             ),
             SubmitAck::Rejected { code } => collector.push_private(
@@ -158,7 +158,7 @@ impl EventProjection {
                 &cancel.symbol,
                 private_report_envelope::Kind::CancelAck(CancelAckReport {
                     request_id: cancel.request_id.as_str().to_string(),
-                    order: Some(order_info(order.clone())),
+                    order: Some(order_info(order)),
                 }),
             ),
             CancelAck::Rejected { code } => collector.push_private(
@@ -233,16 +233,15 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                 *self.fill_index += 1;
                 let taker_id = OrderId::new(fill.taker.get());
                 let maker_id = OrderId::new(fill.maker.get());
-                let taker = self
-                    .engine
+                let engine = self.engine;
+                let taker = engine
                     .order_metadata(taker_id)
                     .ok_or(ProjectionError::MissingOrderMetadata(taker_id))?;
-                let maker = self
-                    .engine
+                let maker = engine
                     .order_metadata(maker_id)
                     .ok_or(ProjectionError::MissingOrderMetadata(maker_id))?;
                 self.push_fill_report(
-                    &taker,
+                    taker,
                     taker_id,
                     FillRole::Taker,
                     fill.price,
@@ -251,7 +250,7 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                     &fill_id,
                 );
                 self.push_fill_report(
-                    &maker,
+                    maker,
                     maker_id,
                     FillRole::Maker,
                     fill.price,
@@ -396,7 +395,7 @@ fn proto_time_in_force(time_in_force: TimeInForce) -> i32 {
     }
 }
 
-fn order_info(order: OrderSnapshot) -> OrderInfo {
+fn order_info(order: &OrderSnapshot) -> OrderInfo {
     OrderInfo {
         order_id: order.order_id.to_string(),
         symbol: order.symbol.as_str().to_string(),

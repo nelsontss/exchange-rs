@@ -1,5 +1,6 @@
 //! Shared completion state written by background tasks and polled by the actor.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -19,6 +20,7 @@ struct ActorProgressState {
 /// `select!` and polls `state`; the actual updates live in `state`.
 pub(crate) struct ActorProgress {
     state: Mutex<ActorProgressState>,
+    pending: AtomicBool,
     wake: Sender<()>,
 }
 
@@ -36,6 +38,7 @@ impl ActorProgress {
                     shipped_seq,
                     shipped_position,
                 }),
+                pending: AtomicBool::new(false),
                 wake: wake_tx,
             }),
             wake_rx,
@@ -50,6 +53,7 @@ impl ActorProgress {
         if let Ok(mut state) = self.state.lock() {
             state.checkpoint_result = Some(result);
         }
+        self.pending.store(true, Ordering::Release);
         self.wake();
     }
 
@@ -67,15 +71,21 @@ impl ActorProgress {
         if let Ok(mut state) = self.state.lock() {
             state.wal_failed = true;
         }
+        self.pending.store(true, Ordering::Release);
         self.wake();
     }
 
     pub(super) fn take_checkpoint_result(&self) -> Result<Option<Result<u64, ()>>, ()> {
+        if !self.pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut state = self.state.lock().map_err(|_| ())?;
         if state.wal_failed {
             return Err(());
         }
-        Ok(state.checkpoint_result.take())
+        let result = state.checkpoint_result.take();
+        self.pending.store(false, Ordering::Release);
+        Ok(result)
     }
 
     pub(super) fn shipped(&self) -> Result<(u64, Option<KafkaPosition>), ()> {
