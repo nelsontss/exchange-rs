@@ -1,5 +1,6 @@
 //! HTTP API router and state for the order gateway.
 
+mod auth;
 mod error;
 mod orders;
 #[cfg(test)]
@@ -11,6 +12,7 @@ use axum::Router;
 use axum::routing::{get, post};
 
 use crate::client::PodCommandClient;
+use exchange_auth::TokenVerifier;
 use exchange_domain::SymbolSpecs;
 
 /// Shared gateway state.
@@ -18,20 +20,20 @@ use exchange_domain::SymbolSpecs;
 pub struct AppState {
     pub(crate) pod: Arc<dyn PodCommandClient>,
     pub(crate) symbols: Arc<SymbolSpecs>,
-    pub(crate) dev_participant: String,
+    pub(crate) verifier: Arc<dyn TokenVerifier>,
 }
 
 impl AppState {
-    /// Creates gateway state with a pod client and temporary symbol metadata.
+    /// Creates gateway state with a pod client, symbol metadata, and token verifier.
     pub fn new(
         pod: Arc<dyn PodCommandClient>,
         symbols: Arc<SymbolSpecs>,
-        dev_participant: impl Into<String>,
+        verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
         Self {
             pod,
             symbols,
-            dev_participant: dev_participant.into(),
+            verifier,
         }
     }
 }

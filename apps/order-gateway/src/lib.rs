@@ -1,7 +1,8 @@
 //! Order gateway: stateless REST edge over engine-pod command RPCs.
 //!
-//! This first slice exposes submit/cancel with a single pod target, a temporary
-//! dev participant header and temporary symbol tick/lot configuration.
+//! This slice exposes submit/cancel with a single pod target, JWT Bearer
+//! authentication via cached identity JWKS, and temporary symbol tick/lot
+//! configuration.
 
 mod api;
 mod client;

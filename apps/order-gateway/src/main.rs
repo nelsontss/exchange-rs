@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use exchange_auth::{JwksTokenVerifier, VerifierConfig};
 use order_gateway::{AppState, GatewayConfig, TonicPodClient, router};
 
 #[tokio::main]
@@ -7,11 +8,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let config = GatewayConfig::from_env()?;
     let pod = TonicPodClient::new(&config.pod_url, config.request_timeout)?;
-    let state = AppState::new(
-        Arc::new(pod),
-        Arc::new(config.symbols),
-        config.dev_participant,
-    );
+    let verifier = JwksTokenVerifier::new(
+        config.jwks_url.clone(),
+        VerifierConfig {
+            issuer: config.jwt_issuer.clone(),
+            audience: config.jwt_audience.clone(),
+            leeway_secs: config.jwt_leeway_seconds,
+        },
+    )?;
+    let state = AppState::new(Arc::new(pod), Arc::new(config.symbols), Arc::new(verifier));
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     let addr = listener.local_addr()?;

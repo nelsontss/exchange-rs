@@ -1,5 +1,7 @@
 //! Full-stack E2E: REST order gateway -> engine pod -> WAL/checkpoint/Kafka.
 
+mod common;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -96,7 +98,8 @@ async fn run_scenario() -> Result<(), String> {
 
     let pod_binary = bin_dir.join("engine-pod");
     let gateway_binary = bin_dir.join("order-gateway");
-    if !pod_binary.exists() || !gateway_binary.exists() {
+    let identity_binary = bin_dir.join("identity");
+    if !pod_binary.exists() || !gateway_binary.exists() || !identity_binary.exists() {
         return Err(format!(
             "missing binaries under {}; run ./scripts/e2e.sh",
             bin_dir.display()
@@ -110,8 +113,10 @@ async fn run_scenario() -> Result<(), String> {
     let pod_addr = env::var("E2E_POD_ADDR").unwrap_or_else(|_| "127.0.0.1:50061".to_string());
     let gateway_addr =
         env::var("E2E_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".to_string());
+    let identity_addr = "127.0.0.1:18084".to_string();
     let pod_url = format!("http://{pod_addr}");
     let gateway_url = format!("http://{gateway_addr}");
+    let identity_url = format!("http://{identity_addr}");
     let orders_url = format!("{gateway_url}/v1/orders");
 
     let pod_envs = vec![
@@ -140,13 +145,34 @@ async fn run_scenario() -> Result<(), String> {
     let gateway_envs = vec![
         ("ORDER_GATEWAY_ADDR", gateway_addr.clone()),
         ("ORDER_GATEWAY_POD_URL", pod_url.clone()),
-        ("ORDER_GATEWAY_DEV_PARTICIPANT", "dev".to_string()),
+        (
+            "ORDER_GATEWAY_JWKS_URL",
+            format!("{identity_url}/.well-known/jwks.json"),
+        ),
+        ("ORDER_GATEWAY_JWT_ISSUER", identity_url.clone()),
         (
             "ORDER_GATEWAY_SYMBOLS",
             "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001".to_string(),
         ),
         ("ORDER_GATEWAY_REQUEST_TIMEOUT_MS", "5000".to_string()),
     ];
+    let identity_envs = common::identity_envs(&identity_addr, &work_dir, "full-stack");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("build HTTP client: {error}"))?;
+    let _identity = ProcessGuard::spawn(
+        "identity",
+        &identity_binary,
+        &identity_envs,
+        &logs_dir.join("identity.log"),
+    )?;
+    common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
+    let session1 =
+        common::register_and_login(&client, &identity_url, "full_acct1", "password-123").await?;
+    let session2 =
+        common::register_and_login(&client, &identity_url, "full_acct2", "password-123").await?;
 
     let mut pod = ProcessGuard::spawn(
         "engine-pod",
@@ -162,10 +188,6 @@ async fn run_scenario() -> Result<(), String> {
         &gateway_envs,
         &logs_dir.join("order-gateway.log"),
     )?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("build HTTP client: {error}"))?;
     wait_health(&client, &gateway_url, Duration::from_secs(20)).await?;
     println!("health ok");
 
@@ -173,7 +195,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-1",
+        &session1.access_token,
         json!({
             "request_id": "req-001",
             "symbol": "BTC-USD",
@@ -196,7 +218,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-2",
+        &session2.access_token,
         json!({
             "request_id": "req-000",
             "symbol": "BTC-482",
@@ -216,7 +238,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-2",
+        &session2.access_token,
         json!({
             "request_id": "req-002",
             "symbol": "BTC-USD",
@@ -235,7 +257,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-1",
+        &session1.access_token,
         json!({
             "request_id": "req-003",
             "symbol": "BTC-USD",
@@ -258,7 +280,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &format!("{gateway_url}/v1/orders/1/cancel"),
-        "acct-1",
+        &session1.access_token,
         json!({"request_id": "req-004", "symbol": "BTC-USD"}),
     )
     .await?;
@@ -270,7 +292,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &format!("{gateway_url}/v1/orders/1/cancel"),
-        "acct-1",
+        &session1.access_token,
         json!({"request_id": "req-005", "symbol": "BTC-USD"}),
     )
     .await?;
@@ -280,7 +302,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &format!("{gateway_url}/v1/orders/999/cancel"),
-        "acct-1",
+        &session1.access_token,
         json!({"request_id": "req-006", "symbol": "BTC-USD"}),
     )
     .await?;
@@ -291,7 +313,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-1",
+        &session1.access_token,
         json!({
             "request_id": "req-007",
             "symbol": "BTC-USD",
@@ -420,7 +442,7 @@ async fn run_scenario() -> Result<(), String> {
 
     let acct1: Vec<&PrivateReportEnvelope> = reports
         .iter()
-        .filter(|report| report.participant == "acct-1")
+        .filter(|report| report.participant == session1.participant_id)
         .collect();
     assert!(acct1.iter().any(|report| matches!(
         &report.kind,
@@ -472,7 +494,7 @@ async fn run_scenario() -> Result<(), String> {
 
     let acct2: Vec<&PrivateReportEnvelope> = reports
         .iter()
-        .filter(|report| report.participant == "acct-2")
+        .filter(|report| report.participant == session2.participant_id)
         .collect();
     assert!(acct2.iter().any(|report| matches!(
         &report.kind,
@@ -507,7 +529,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-1",
+        &session1.access_token,
         json!({
             "request_id": "req-008",
             "symbol": "BTC-USD",
@@ -549,7 +571,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-1",
+        &session1.access_token,
         json!({
             "request_id": "req-009",
             "symbol": "BTC-USD",
@@ -574,12 +596,12 @@ async fn run_scenario() -> Result<(), String> {
 async fn post_order(
     client: &reqwest::Client,
     url: &str,
-    participant: &str,
+    access_token: &str,
     body: Value,
 ) -> Result<(StatusCode, Value), String> {
     let response = client
         .post(url)
-        .header("x-participant-id", participant)
+        .header("authorization", format!("Bearer {access_token}"))
         .json(&body)
         .send()
         .await

@@ -16,7 +16,8 @@ use tower::ServiceExt;
 
 use super::{AppState, router};
 use crate::client::{PodCommandClient, PodRpcError};
-use exchange_domain::SymbolSpecs;
+use exchange_auth::{AuthError, Principal, Scopes, TokenVerifier};
+use exchange_domain::{ParticipantId, SymbolSpecs};
 
 type SubmitResult = Result<SubmitOrderResponse, PodRpcError>;
 type CancelResult = Result<CancelOrderResponse, PodRpcError>;
@@ -76,11 +77,30 @@ impl PodCommandClient for FakePod {
     }
 }
 
+struct TestVerifier;
+
+#[async_trait]
+impl TokenVerifier for TestVerifier {
+    async fn verify(&self, token: &str) -> Result<Principal, AuthError> {
+        let (participant, scopes) = match token {
+            "test-token" => ("dev", Scopes::all()),
+            "acct-7-token" => ("acct-7", Scopes::all()),
+            "read-only-token" => ("acct-7", Scopes::read()),
+            _ => return Err(AuthError::InvalidToken),
+        };
+        Ok(Principal {
+            participant: ParticipantId::new(participant),
+            scopes,
+            expires_at: u64::MAX,
+        })
+    }
+}
+
 fn app(pod: Arc<FakePod>) -> Router {
     let symbols =
         Arc::new(SymbolSpecs::parse("BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001").expect("symbols"));
     let pod: Arc<dyn PodCommandClient> = pod;
-    router(AppState::new(pod, symbols, "dev"))
+    router(AppState::new(pod, symbols, Arc::new(TestVerifier)))
 }
 
 fn order_info(
@@ -128,12 +148,18 @@ fn cancelled_order() -> CancelOrderResponse {
 }
 
 fn post_json(uri: &str, body: &str) -> Request<Body> {
-    Request::builder()
+    post_json_with_token(uri, body, Some("test-token"))
+}
+
+fn post_json_with_token(uri: &str, body: &str, token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
         .method("POST")
         .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .expect("request")
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder.body(Body::from(body.to_string())).expect("request")
 }
 
 async fn response_json(response: Response) -> Value {
@@ -190,15 +216,12 @@ async fn submit_accepted_returns_201_order_terms() {
 }
 
 #[tokio::test]
-async fn participant_header_overrides_dev_participant() {
+async fn bearer_participant_and_trade_scope_are_forwarded() {
     let pod = FakePod::new();
     pod.push_submit(Ok(accepted_submit()));
-    let request = Request::builder()
-        .method("POST")
-        .uri("/v1/orders")
-        .header("content-type", "application/json")
-        .header("x-participant-id", "acct-7")
-        .body(Body::from(
+    let response = app(pod.clone())
+        .oneshot(post_json_with_token(
+            "/v1/orders",
             r#"{
                 "request_id": "req-001",
                 "symbol": "BTC-USD",
@@ -207,13 +230,58 @@ async fn participant_header_overrides_dev_participant() {
                 "quantity": "1.5",
                 "time_in_force": "post_only"
             }"#,
+            Some("acct-7-token"),
         ))
-        .expect("request");
-    let response = app(pod.clone()).oneshot(request).await.expect("response");
+        .await
+        .expect("response");
     assert_eq!(response.status(), StatusCode::CREATED);
     let submits = pod.submits.lock().expect("submits lock");
     assert_eq!(submits[0].participant, "acct-7");
     assert_eq!(submits[0].time_in_force, ProtoTimeInForce::PostOnly as i32);
+}
+
+#[tokio::test]
+async fn rejects_missing_invalid_and_insufficient_scope_tokens() {
+    let pod = FakePod::new();
+    let router = app(pod);
+
+    let missing = router
+        .clone()
+        .oneshot(post_json_with_token(
+            "/v1/orders",
+            r#"{"request_id":"req-1","symbol":"BTC-USD","side":"buy","price":"100.50","quantity":"1.5"}"#,
+            None,
+        ))
+        .await
+        .expect("response");
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(missing).await["error"]["code"],
+        json!("unauthorized")
+    );
+
+    let invalid = router
+        .clone()
+        .oneshot(post_json_with_token(
+            "/v1/orders",
+            r#"{"request_id":"req-1","symbol":"BTC-USD","side":"buy","price":"100.50","quantity":"1.5"}"#,
+            Some("bad-token"),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+
+    let forbidden = router
+        .oneshot(post_json_with_token(
+            "/v1/orders",
+            r#"{"request_id":"req-1","symbol":"BTC-USD","side":"buy","price":"100.50","quantity":"1.5"}"#,
+            Some("read-only-token"),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let value = response_json(forbidden).await;
+    assert_eq!(value["error"]["code"], json!("forbidden"));
 }
 
 #[tokio::test]

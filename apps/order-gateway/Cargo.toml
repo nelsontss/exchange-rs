@@ -11,6 +11,7 @@ workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
+exchange-auth.workspace = true
 exchange-domain.workspace = true
 exchange-proto.workspace = true
 serde.workspace = true

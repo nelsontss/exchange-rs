@@ -6,6 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{SecondsFormat, Utc};
+use exchange_auth::Scope;
 use exchange_domain::{Side, TimeInForce};
 use exchange_proto::exchange::v1::{
     CancelOrderRequest, Side as ProtoSide, SubmitOrderRequest, TimeInForce as ProtoTimeInForce,
@@ -14,10 +15,9 @@ use exchange_proto::exchange::v1::{
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
+use super::auth;
 use super::error::{ApiError, map_cancel_rejection, map_rpc_error, map_submit_rejection};
 use exchange_domain::{DecimalError, SymbolSpec};
-
-const PARTICIPANT_HEADER: &str = "x-participant-id";
 
 #[derive(Deserialize)]
 pub(crate) struct SubmitOrderBody {
@@ -64,6 +64,7 @@ pub(crate) async fn submit_order(
     headers: HeaderMap,
     payload: Result<Json<SubmitOrderBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let auth = auth::require(&state, &headers, Scope::Trade).await?;
     let Json(body) = payload.map_err(json_rejection)?;
     let request_id = body.request_id;
     let with_id = |error: ApiError| error.with_request_id(Some(request_id.clone()));
@@ -102,7 +103,7 @@ pub(crate) async fn submit_order(
 
     let request = SubmitOrderRequest {
         request_id: request_id.clone(),
-        participant: resolve_participant(&state, &headers),
+        participant: auth.participant.as_str().to_string(),
         symbol: body.symbol,
         side: to_proto_side(side) as i32,
         price_ticks,
@@ -140,6 +141,7 @@ pub(crate) async fn cancel_order(
     Path(order_id): Path<String>,
     payload: Result<Json<CancelOrderBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let auth = auth::require(&state, &headers, Scope::Trade).await?;
     let Json(body) = payload.map_err(json_rejection)?;
     let request_id = body.request_id;
     let with_id = |error: ApiError| error.with_request_id(Some(request_id.clone()));
@@ -160,7 +162,7 @@ pub(crate) async fn cancel_order(
 
     let request = CancelOrderRequest {
         request_id: request_id.clone(),
-        participant: resolve_participant(&state, &headers),
+        participant: auth.participant.as_str().to_string(),
         symbol: body.symbol,
         order_id,
     };
@@ -208,16 +210,6 @@ fn validate_request_id(request_id: &str) -> Result<(), ApiError> {
             "request_id must be 1-64 characters of [A-Za-z0-9_.:-]",
         ))
     }
-}
-
-fn resolve_participant(state: &AppState, headers: &HeaderMap) -> String {
-    headers
-        .get(PARTICIPANT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| state.dev_participant.clone())
 }
 
 fn price_error(error: DecimalError) -> ApiError {

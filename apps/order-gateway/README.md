@@ -6,9 +6,10 @@ client contract is [../../docs/api.md](../../docs/api.md).
 
 Status: first scaffold implemented with `POST /v1/orders`,
 `POST /v1/orders/{order_id}/cancel` and `GET /v1/health` against one engine
-pod. OAuth, control-plane symbol/placement watch, pod selection, private
-WebSocket/report consumption, queries, idempotency and rate limits are future
-work.
+pod. Trading endpoints require a Bearer JWT issued by `identity` and `trade`
+scope, verified offline via `exchange-auth` cached JWKS. Control-plane
+symbol/placement watch, pod selection, queries, idempotency and rate limits are
+future work.
 
 ## Layout
 
@@ -21,6 +22,7 @@ apps/order-gateway/src/
   api/
     mod.rs         AppState and REST router
     orders.rs      submit/cancel/health handlers and DTOs
+    auth.rs        Bearer JWT extraction + scope check
     error.rs       API error envelope and pod rejection/RPC mapping
     tests.rs       HTTP router tests with a fake pod client
 ```
@@ -31,7 +33,10 @@ apps/order-gateway/src/
 | --- | --- | --- |
 | `ORDER_GATEWAY_ADDR` | `127.0.0.1:8081` | HTTP listen address |
 | `ORDER_GATEWAY_POD_URL` | `http://127.0.0.1:50051` | single engine-pod gRPC URL |
-| `ORDER_GATEWAY_DEV_PARTICIPANT` | `dev` | participant used when no `X-Participant-Id` header is sent |
+| `ORDER_GATEWAY_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` | identity JWKS endpoint (keys cached) |
+| `ORDER_GATEWAY_JWT_ISSUER` | `http://127.0.0.1:8084` | expected JWT `iss` |
+| `ORDER_GATEWAY_JWT_AUDIENCE` | `exchange` | expected JWT `aud` |
+| `ORDER_GATEWAY_JWT_LEEWAY_SECONDS` | `30` | verifier clock-skew leeway |
 | `ORDER_GATEWAY_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` | temporary `SYMBOL:TICK:LOT` metadata for decimal conversion |
 | `ORDER_GATEWAY_REQUEST_TIMEOUT_MS` | `5000` | per-command gRPC deadline |
 
@@ -40,8 +45,10 @@ Temporary seams for this slice:
 Local dev defaults live in [`dev.env`](dev.env) and are loaded by
 `./scripts/dev.sh gateway`.
 
-- Participant resolution reads `X-Participant-Id` or falls back to
-  `ORDER_GATEWAY_DEV_PARTICIPANT`; replace with OAuth later.
+- Participant resolution uses the verified JWT `sub`; missing/invalid/expired
+  tokens return `401 unauthorized`, missing `trade` scope returns `403
+  forbidden`, and key-backend failure with no cached JWKS returns `503
+  service_unavailable`.
 - Symbol tick/lot metadata comes from `ORDER_GATEWAY_SYMBOLS`; replace with the
   control-plane symbol watch later.
 - The pod URL is a direct env target; no symbol-to-pod routing/epochs yet.
@@ -69,12 +76,22 @@ another terminal:
 ./scripts/dev.sh gateway
 ```
 
-Then call it:
+Start identity (`./scripts/dev.sh identity`), register/login to obtain a token,
+then call the gateway:
 
 ```sh
+curl -sS -X POST http://127.0.0.1:8084/v1/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"password-123"}'
+
+TOKEN=$(curl -sS -X POST http://127.0.0.1:8084/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"password-123"}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+
 curl -sS -X POST http://127.0.0.1:8081/v1/orders \
   -H 'content-type: application/json' \
-  -H 'x-participant-id: acct-1' \
+  -H "authorization: Bearer $TOKEN" \
   -d '{"request_id":"req-001","symbol":"BTC-USD","side":"buy","price":"100.50","quantity":"1.5"}'
 ```
 

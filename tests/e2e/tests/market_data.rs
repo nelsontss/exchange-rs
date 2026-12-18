@@ -1,5 +1,7 @@
 //! Public market-data E2E: lazy snapshot seeding + live-only WebSocket stream.
 
+mod common;
+
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -88,7 +90,13 @@ async fn run_scenario() -> Result<(), String> {
     let pod_binary = bin_dir.join("engine-pod");
     let gateway_binary = bin_dir.join("order-gateway");
     let market_data_binary = bin_dir.join("market-data");
-    for binary in [&pod_binary, &gateway_binary, &market_data_binary] {
+    let identity_binary = bin_dir.join("identity");
+    for binary in [
+        &pod_binary,
+        &gateway_binary,
+        &market_data_binary,
+        &identity_binary,
+    ] {
         if !binary.exists() {
             return Err(format!(
                 "missing binary {}; run ./scripts/e2e.sh",
@@ -104,9 +112,11 @@ async fn run_scenario() -> Result<(), String> {
     let pod_addr = "127.0.0.1:50063".to_string();
     let gateway_addr = "127.0.0.1:18086".to_string();
     let market_data_addr = "127.0.0.1:18087".to_string();
+    let identity_addr = "127.0.0.1:18082".to_string();
     let pod_url = format!("http://{pod_addr}");
     let gateway_url = format!("http://{gateway_addr}");
     let market_data_url = format!("http://{market_data_addr}");
+    let identity_url = format!("http://{identity_addr}");
 
     let pod_envs = vec![
         ("ENGINE_POD_ADDR", pod_addr.clone()),
@@ -134,7 +144,11 @@ async fn run_scenario() -> Result<(), String> {
     let gateway_envs = vec![
         ("ORDER_GATEWAY_ADDR", gateway_addr.clone()),
         ("ORDER_GATEWAY_POD_URL", pod_url.clone()),
-        ("ORDER_GATEWAY_DEV_PARTICIPANT", "dev".to_string()),
+        (
+            "ORDER_GATEWAY_JWKS_URL",
+            format!("{identity_url}/.well-known/jwks.json"),
+        ),
+        ("ORDER_GATEWAY_JWT_ISSUER", identity_url.clone()),
         (
             "ORDER_GATEWAY_SYMBOLS",
             "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001".to_string(),
@@ -156,6 +170,23 @@ async fn run_scenario() -> Result<(), String> {
         ("MARKET_DATA_SNAPSHOT_TIMEOUT_MS", "5000".to_string()),
     ];
 
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("build HTTP client: {error}"))?;
+    let identity_envs = common::identity_envs(&identity_addr, &work_dir, "market-data");
+    let _identity = ProcessGuard::spawn(
+        "market-data identity",
+        &identity_binary,
+        &identity_envs,
+        &logs_dir.join("market-data-identity.log"),
+    )?;
+    common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
+    let md1 =
+        common::register_and_login(&client, &identity_url, "md_acct1", "password-123").await?;
+    let md2 =
+        common::register_and_login(&client, &identity_url, "md_acct2", "password-123").await?;
+
     let _pod = ProcessGuard::spawn(
         "market-data engine-pod",
         &pod_binary,
@@ -170,10 +201,6 @@ async fn run_scenario() -> Result<(), String> {
         &gateway_envs,
         &logs_dir.join("market-data-gateway.log"),
     )?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("build HTTP client: {error}"))?;
     wait_health(&client, &gateway_url, Duration::from_secs(20)).await?;
 
     let market_data = ProcessGuard::spawn(
@@ -211,7 +238,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-md-1",
+        &md1.access_token,
         json!({
             "request_id": "md-1",
             "symbol": "ETH-USD",
@@ -242,7 +269,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-md-2",
+        &md2.access_token,
         json!({
             "request_id": "md-2",
             "symbol": "ETH-USD",
@@ -349,7 +376,7 @@ async fn run_scenario() -> Result<(), String> {
     let (status, body) = post_order(
         &client,
         &orders_url,
-        "acct-md-1",
+        &md1.access_token,
         json!({
             "request_id": "md-3",
             "symbol": "ETH-USD",
@@ -437,12 +464,12 @@ async fn read_ws_json(read: &mut WsRead, timeout: Duration) -> Result<Value, Str
 async fn post_order(
     client: &reqwest::Client,
     url: &str,
-    participant: &str,
+    access_token: &str,
     body: Value,
 ) -> Result<(StatusCode, Value), String> {
     let response = client
         .post(url)
-        .header("x-participant-id", participant)
+        .header("authorization", format!("Bearer {access_token}"))
         .json(&body)
         .send()
         .await
