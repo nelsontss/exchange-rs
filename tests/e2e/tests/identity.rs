@@ -250,8 +250,201 @@ async fn run_scenario() -> Result<(), String> {
         .map_err(|error| format!("decode refreshed me: {error}"))?;
     assert_eq!(me["participant_id"], participant_id);
 
-    println!("identity register/login/refresh/logout/JWKS ok");
+    // Seeded dev/E2E OAuth client can mint a JWT without registering/logging in.
+    let seeded =
+        common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_1).await?;
+    assert_eq!(seeded.participant_id, "acct_e2e_1");
+
+    // A registered user can create and list OAuth clients with their user JWT.
+    let clients_url = format!("{identity_url}/v1/oauth/clients");
+    let (status, created) = post_json(
+        &client,
+        &clients_url,
+        Some(&new_access),
+        json!({"name": "read-bot", "scopes": ["read"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "create client: {created}");
+    let oauth_client_id = created["client_id"]
+        .as_str()
+        .ok_or_else(|| format!("create client missing client_id: {created}"))?
+        .to_string();
+    let oauth_client_secret = created["client_secret"]
+        .as_str()
+        .ok_or_else(|| format!("create client missing client_secret: {created}"))?
+        .to_string();
+    assert!(oauth_client_id.starts_with("cli_"));
+    assert!(!oauth_client_secret.is_empty());
+    assert_eq!(created["name"], "read-bot");
+    assert_eq!(created["scopes"], json!(["read"]));
+
+    let list = client
+        .get(&clients_url)
+        .bearer_auth(&new_access)
+        .send()
+        .await
+        .map_err(|error| format!("GET clients: {error}"))?
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("decode clients: {error}"))?;
+    let listed = list["clients"]
+        .as_array()
+        .ok_or_else(|| format!("clients response missing array: {list}"))?
+        .iter()
+        .find(|entry| entry["client_id"] == oauth_client_id)
+        .ok_or_else(|| format!("created client missing from list: {list}"))?;
+    assert!(listed.get("client_secret").is_none());
+    assert_eq!(listed["scopes"], json!(["read"]));
+
+    let (status, body) = post_json(
+        &client,
+        &clients_url,
+        Some(&new_access),
+        json!({"name": "bad-bot", "scopes": ["admin"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown scope: {body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    // Unsolicited creation without a Bearer token is rejected.
+    let (status, _body) = post_json(
+        &client,
+        &clients_url,
+        None,
+        json!({"name": "anon-bot", "scopes": ["read"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let token_url = format!("{identity_url}/v1/oauth/token");
+
+    // Exchange client credentials for a JWT; no refresh token is issued.
+    let (status, issued) = oauth_token_request(
+        &client,
+        &token_url,
+        &oauth_client_id,
+        &oauth_client_secret,
+        "grant_type=client_credentials",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "client token: {issued}");
+    assert_eq!(issued["token_type"], "Bearer");
+    assert_eq!(issued["expires_in"], 900);
+    assert_eq!(issued["scope"], "read");
+    assert!(issued.get("refresh_token").is_none());
+    let client_access = issued["access_token"]
+        .as_str()
+        .ok_or_else(|| format!("client token missing access_token: {issued}"))?
+        .to_string();
+    let client_me = client
+        .get(&me_url)
+        .bearer_auth(&client_access)
+        .send()
+        .await
+        .map_err(|error| format!("GET client me: {error}"))?
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("decode client me: {error}"))?;
+    assert_eq!(client_me["participant_id"], participant_id);
+    assert_eq!(client_me["scopes"], json!(["read"]));
+    assert_eq!(client_me["client_id"], oauth_client_id);
+
+    // Client tokens cannot manage OAuth clients.
+    let management = client
+        .get(&clients_url)
+        .bearer_auth(&client_access)
+        .send()
+        .await
+        .map_err(|error| format!("GET clients with client token: {error}"))?;
+    assert_eq!(management.status(), StatusCode::FORBIDDEN);
+    let (status, body) = post_json(
+        &client,
+        &clients_url,
+        Some(&client_access),
+        json!({"name": "nested-bot", "scopes": ["read"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "client manage: {body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    // Scope escalation, invalid credentials, and wrong grant are rejected.
+    let (status, body) = oauth_token_request(
+        &client,
+        &token_url,
+        &oauth_client_id,
+        &oauth_client_secret,
+        "grant_type=client_credentials&scope=trade",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "scope escalation: {body}");
+    assert_eq!(body["error"], "invalid_scope");
+
+    let (status, body) = oauth_token_request(
+        &client,
+        &token_url,
+        &oauth_client_id,
+        "wrong-secret",
+        "grant_type=client_credentials",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong secret: {body}");
+    assert_eq!(body["error"], "invalid_client");
+
+    let (status, body) = oauth_token_request(
+        &client,
+        &token_url,
+        &oauth_client_id,
+        &oauth_client_secret,
+        "grant_type=password",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong grant: {body}");
+    assert_eq!(body["error"], "unsupported_grant_type");
+
+    // Revoking a client stops future token minting.
+    let revoke = client
+        .delete(format!("{clients_url}/{oauth_client_id}"))
+        .bearer_auth(&new_access)
+        .send()
+        .await
+        .map_err(|error| format!("DELETE client: {error}"))?;
+    assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+    let (status, body) = oauth_token_request(
+        &client,
+        &token_url,
+        &oauth_client_id,
+        &oauth_client_secret,
+        "grant_type=client_credentials",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked client: {body}");
+    assert_eq!(body["error"], "invalid_client");
+
+    println!("identity register/login/refresh/logout/JWKS + oauth clients ok");
     Ok(())
+}
+
+async fn oauth_token_request(
+    client: &reqwest::Client,
+    url: &str,
+    client_id: &str,
+    client_secret: &str,
+    form: &str,
+) -> Result<(StatusCode, Value), String> {
+    let response = client
+        .post(url)
+        .basic_auth(client_id, Some(client_secret))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form.to_string())
+        .send()
+        .await
+        .map_err(|error| format!("POST {url}: {error}"))?;
+    let status = response.status();
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("decode response from {url}: {error}"))?;
+    Ok((status, body))
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {

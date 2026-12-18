@@ -170,10 +170,9 @@ async fn run_scenario() -> Result<(), String> {
     )?;
     common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
     let session1 =
-        common::register_and_login(&client, &identity_url, "full_acct1", "password-123").await?;
+        common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_1).await?;
     let session2 =
-        common::register_and_login(&client, &identity_url, "full_acct2", "password-123").await?;
-
+        common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_2).await?;
     let mut pod = ProcessGuard::spawn(
         "engine-pod",
         &pod_binary,
@@ -190,6 +189,24 @@ async fn run_scenario() -> Result<(), String> {
     )?;
     wait_health(&client, &gateway_url, Duration::from_secs(20)).await?;
     println!("health ok");
+
+    let read_only =
+        common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_READ).await?;
+    let (status, body) = post_order(
+        &client,
+        &orders_url,
+        &read_only.access_token,
+        json!({
+            "request_id": "read-only-req",
+            "symbol": "BTC-USD",
+            "side": "buy",
+            "price": "100.50",
+            "quantity": "1.5"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "read-only client: {body}");
+    assert_eq!(body["error"]["code"], "forbidden");
 
     // Resting buy: order 1.
     let (status, body) = post_order(

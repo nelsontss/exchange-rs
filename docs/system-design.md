@@ -85,7 +85,7 @@ flowchart LR
     end
 
     TRADE -->|"register/login · TLS"| IDP
-    BOTS -->|"register/login · TLS"| IDP
+    BOTS -->|"register/login or client credentials · TLS"| IDP
     IDP -->|"JWT"| TRADE
     IDP -->|"JWT"| BOTS
     IDP -.->|"JWKS"| OG
@@ -149,7 +149,7 @@ flowchart LR
 
 | Component | Owns | Must not |
 | --- | --- | --- |
-| [Identity provider](components/identity.md) | user registry, password hashing, JWT/JWKS issuance, refresh rotation/logout | be on the order ack path, hold order book/order state |
+| [Identity provider](components/identity.md) | user registry, password hashing, OAuth client-credentials, JWT/JWKS issuance, refresh rotation/logout | be on the order ack path, hold order book/order state |
 | [Order gateway](components/order-gateway.md) | client REST, JWT auth/scope checks, rate limit, stateless validation, symbol/epoch routing | read engines, hold authoritative order state |
 | [Engine pod](components/engine-pod.md) | per-symbol actor threads/mailboxes, engine + order registry, segmented WAL, checkpoints/Snapshotter, WAL/Event projectors | touch another symbol's state, block the actor on Kafka or network I/O |
 | [Control plane](components/control-plane.md) | symbol registry/config, symbol→pod assignment, epochs/leases, presence | be on the order path |
@@ -160,7 +160,7 @@ flowchart LR
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ identity provider | register/login/refresh/logout/me REST | TLS | issues JWT + rotating refresh tokens; JWKS is public |
+| Client ↔ identity provider | register/login/refresh/logout/me + OAuth client management/token REST | TLS | issues JWT + rotating refresh tokens; bots use client_credentials JWTs; JWKS public |
 | Client ↔ order gateway | REST submit/cancel/queries | TLS | order entry REST with Bearer JWT; session pinned to one gateway |
 | Client ↔ public market-data service | REST book snapshot + live-only public WebSocket | TLS | snapshot via GET `/v1/book/{symbol}`; deltas/trades live; no order entry |
 | Client ↔ private market-data service | JWT-authenticated private WebSocket | TLS | live-only execution reports; JWT at handshake; no order entry |
@@ -361,7 +361,8 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
 | Failure | Policy |
 | --- | --- |
 | Client disconnect | private stream is live-only; reconnect/auth and reconcile via REST |
-| Identity unavailable | new logins/refreshes fail; cached JWKS tokens still verify offline |
+| Identity unavailable | new logins/refreshes/client token issuance fail; cached JWKS tokens still verify offline |
+| OAuth client revoked | future token issuance fails `401 invalid_client`; existing JWT valid until `exp` |
 | Invalid/expired JWT | gateway `401 unauthorized`; private WS close `4401`; missing scope gateway `403 forbidden` |
 | Private WS auth failure | invalid token closes `4401`; missing auth within 5s closes `4408`; unavailable JWKS `1013 auth_unavailable` |
 | Slow private WS consumer | broadcast receiver lag or blocked write; close `1013 slow_consumer` |

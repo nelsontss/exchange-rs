@@ -22,7 +22,7 @@ service.
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
 | `postgres` | `postgres:17-alpine` | `127.0.0.1:55432` | identity users + refresh tokens |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
-| `identity` | `apps/identity/Dockerfile` (profile `app`) or `dev.sh identity` | `127.0.0.1:8084` | register/login, JWT/JWKS, refresh/logout |
+| `identity` | `apps/identity/Dockerfile` (profile `app`) or `dev.sh identity` | `127.0.0.1:8084` | register/login, OAuth clients, JWT/JWKS, refresh/logout |
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
 | `order-gateway` | `apps/order-gateway/Dockerfile` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 | `market-data` | `apps/market-data/Dockerfile` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
@@ -89,6 +89,24 @@ curl -sS http://127.0.0.1:8084/v1/auth/me -H "authorization: Bearer $TOKEN"
 
 Access tokens last 15 minutes; login also returns a rotating refresh token for
 `POST /v1/auth/refresh`, and `POST /v1/auth/logout` revokes its session family.
+Create an OAuth client for bots and exchange client credentials for a JWT:
+
+```sh
+CLIENT=$(curl -sS -X POST http://127.0.0.1:8084/v1/oauth/clients \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"bot","scopes":["read","trade"]}')
+CLIENT_ID=$(printf '%s' "$CLIENT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_id"])')
+CLIENT_SECRET=$(printf '%s' "$CLIENT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_secret"])')
+
+BOT_TOKEN=$(curl -sS -X POST http://127.0.0.1:8084/v1/oauth/token \
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -d 'grant_type=client_credentials' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+```
+
+Use `BOT_TOKEN` exactly like `$TOKEN` on the gateway or private WebSocket.
 See [components/identity.md](components/identity.md) and
 [`apps/identity/README.md`](../apps/identity/README.md).
 
@@ -282,6 +300,7 @@ Host-run identity defaults:
 | `IDENTITY_REFRESH_TTL_SECONDS` | `2592000` |
 | `IDENTITY_LEEWAY_SECONDS` | `30` |
 | `IDENTITY_DATA_DIR` | `.dev/identity` |
+| `IDENTITY_SEED_CLIENTS` | unset (dev/E2E-only seeds `client_id:client_secret:participant_id:scopes;...`) |
 
 Host-run market-data defaults:
 
@@ -396,7 +415,8 @@ PostgreSQL, initializes topics/bucket, builds the debug `identity`,
 binaries, then runs sequential scenarios covering:
 
 - identity registration/login/JWKS, refresh rotation + reuse revocation, logout,
-  `/me` auth and duplicate/bad-credential errors,
+  `/me` auth, duplicate/bad-credential errors, OAuth client create/list/revoke,
+  client-credentials token issuance/scope checks, and seeded dev clients,
 - gateway `GET /v1/health` and REST input validation/error mapping,
 - submit, crossing fill and cancel through REST → gRPC → WAL,
 - `engine.wal.commands`, `market.events` and `private.reports` Kafka projections,
@@ -407,7 +427,9 @@ binaries, then runs sequential scenarios covering:
   live-only WebSocket delta/trade streaming, including unloaded-symbol
   subscriptions, ping/pong, errors and market-data restart,
 - private market-data JWT auth (`4401`/`4408`), participant-isolated live
-  report streaming (`ack`/`fill`/`done`/`cancel_ack`) and post-auth errors.
+  report streaming (`ack`/`fill`/`done`/`cancel_ack`), read-only client checks
+  and post-auth errors. Non-identity gateway/market-data/private E2E scenarios
+  exchange pre-seeded E2E OAuth clients for JWTs instead of register/login.
 
 The E2E instances listen on alternate ports (`50061`/`50063`/`50064`,
 `18081`, `18086`/`18087`, `18088`/`18089`, `18082`/`18083`/`18084`/`18085`)
@@ -425,6 +447,7 @@ publishing, and version tags (`v*`).
 ## Limits
 
 Local dev is single-node with replication factor 1, no TLS/SASL/ACLs and dev
-credentials. It exercises the Kafka protocol/client path and S3 API objects,
+credentials; `IDENTITY_SEED_CLIENTS` is dev/test-only and must stay unset in
+production. It exercises the Kafka protocol/client path and S3 API objects,
 not production HA, retention scale or security. The compose dependencies are
 local-development tooling, not a production deployment definition.

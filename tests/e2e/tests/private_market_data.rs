@@ -180,10 +180,8 @@ async fn run_scenario() -> Result<(), String> {
         &logs_dir.join("private-data-identity.log"),
     )?;
     common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
-    let alice =
-        common::register_and_login(&client, &identity_url, "private_alice", "password-123").await?;
-    let bob =
-        common::register_and_login(&client, &identity_url, "private_bob", "password-123").await?;
+    let alice = common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_1).await?;
+    let bob = common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_2).await?;
 
     let _pod = ProcessGuard::spawn(
         "private-data engine-pod",
@@ -216,6 +214,10 @@ async fn run_scenario() -> Result<(), String> {
         connect_private(&ws_url, &alice.access_token, &alice.participant_id).await?;
     let (_bob_write, mut bob_read) =
         connect_private(&ws_url, &bob.access_token, &bob.participant_id).await?;
+    let read_only =
+        common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_READ).await?;
+    let (_read_write, _read_stream) =
+        connect_private(&ws_url, &read_only.access_token, &read_only.participant_id).await?;
 
     // Post-auth ping/pong and second-auth rejection.
     send_json(&mut alice_write, json!({"op": "ping", "id": "p-1"})).await?;

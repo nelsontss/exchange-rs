@@ -28,6 +28,20 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
 
+    /// Valid token lacking required entitlement/kind (`403 forbidden`).
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
+    /// Unknown or not-owned OAuth client (`404 client_not_found`).
+    pub fn client_not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "client_not_found",
+            "OAuth client does not exist",
+        )
+    }
+
     /// Duplicate username (`409 username_taken`).
     pub fn username_taken() -> Self {
         Self::new(

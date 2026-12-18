@@ -32,7 +32,8 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
 - REST sends `Authorization: Bearer <jwt-access-token>`. The token resolves to
   a `participant` through its `sub` claim; tokens carry `read` and/or `trade`
   scopes. Missing/invalid/expired tokens return `401 unauthorized`; missing
-  required scope returns `403 forbidden`.
+  required scope returns `403 forbidden`. Both user access tokens and OAuth
+  client-credentials tokens work on protected APIs.
 - The private WebSocket authenticates with an `auth` frame carrying the JWT
   within 5 seconds of connecting (Section 6) and requires `read` scope. JWT
   expiry is checked at the handshake; an authenticated socket remains live
@@ -116,9 +117,80 @@ request because gateways verify JWTs offline using cached JWKS keys.
   }
   ```
 
+  With an OAuth client token, `scopes` reflect the token's granted scope and
+  `client_id` is included. Client tokens cannot use OAuth client management
+  endpoints (`403 forbidden`).
+
 - `GET /.well-known/jwks.json` returns the public Ed25519 JWKS (`kty=OKP`,
   `crv=Ed25519`, `alg=EdDSA`, `use=sig`, `kid`, `x`). Access JWTs carry `iss`,
   `sub` (participant ID), `aud` (`exchange`), `scope`, `exp`, `iat`, `jti`.
+
+### 2.2 OAuth clients for bots
+
+Registered users can create OAuth clients for bots; bots use OAuth 2.0
+Client Credentials instead of interactive login. Manage clients with a user
+Bearer JWT (`POST/GET/DELETE /v1/oauth/clients*`); OAuth client tokens are
+rejected from client management with `403 forbidden`.
+
+- `POST /v1/oauth/clients`
+
+  ```json
+  { "name": "market-maker-bot", "scopes": ["read", "trade"] }
+  ```
+
+  `scopes` is optional and defaults to all owner scopes; explicit scopes must be
+  a non-empty subset of the owner's scopes. Returns `201` with the secret shown
+  once:
+
+  ```json
+  {
+    "client_id": "cli_...",
+    "client_secret": "<opaque>",
+    "name": "market-maker-bot",
+    "scopes": ["read", "trade"],
+    "created_at": "2026-12-14T12:00:00Z"
+  }
+  ```
+
+- `GET /v1/oauth/clients` returns `{"clients": [...]}` for active clients owned
+  by the caller, without secrets.
+- `DELETE /v1/oauth/clients/{client_id}` returns `204`; unknown/not-owned
+  clients return `404 client_not_found`.
+- `POST /v1/oauth/token` (HTTP Basic `client_id:client_secret`,
+  `application/x-www-form-urlencoded`):
+
+  ```text
+  grant_type=client_credentials&scope=read+trade
+  ```
+
+  `scope` is optional and must be a subset of the client's allowed scopes.
+  Returns:
+
+  ```json
+  {
+    "access_token": "<jwt>",
+    "token_type": "Bearer",
+    "expires_in": 900,
+    "scope": "read trade"
+  }
+  ```
+
+  No `refresh_token` is returned for client credentials; bots request a new JWT
+  with the same client credentials. Client tokens have `sub` = owning user's
+  participant ID and `client_id` = OAuth client id; they work with
+  `Authorization: Bearer` on the gateway and `auth` frames on `/v1/ws/private`.
+  Revoking a client stops future token issuance; issued JWTs stay valid until
+  `exp` (15 minutes default).
+
+  Token endpoint errors use OAuth JSON (`{"error": "...",
+  "error_description": "..."}`) with `400 invalid_request`,
+  `400 unsupported_grant_type`, `400 invalid_scope`, or `401 invalid_client`
+  (with `WWW-Authenticate: Basic`).
+
+- `GET /.well-known/jwks.json` returns the public Ed25519 JWKS (`kty=OKP`,
+  `crv=Ed25519`, `alg=EdDSA`, `use=sig`, `kid`, `x`). Access JWTs carry `iss`,
+  `sub` (participant ID), `aud` (`exchange`), `scope`, `exp`, `iat`, `jti`, and
+  optional `client_id` for OAuth client tokens.
 
 ## 3. Errors
 
@@ -144,6 +216,7 @@ on `order_not_active`.
 | 401 | `invalid_credentials` | wrong username or password |
 | 403 | `forbidden` | token lacks the required scope |
 | 404 | `order_not_found` | no order with that id for this participant |
+| 404 | `client_not_found` | OAuth client does not exist or is not owned by the caller |
 | 404 | `unknown_symbol` | symbol does not exist (path endpoints) |
 | 409 | `username_taken` | registration username already exists |
 | 409 | `request_id_conflict` | same `request_id` reused with a different payload |

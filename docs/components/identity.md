@@ -1,9 +1,9 @@
 # Identity provider — architectural internals
 
 Status: implemented in `apps/identity` with PostgreSQL, Argon2id credentials,
-Ed25519 JWT access tokens, JWKS, rotating refresh tokens, logout, and `/me`.
-No email dependency, password recovery, MFA, key-rotation UI, or OIDC provider
-surface yet.
+Ed25519 JWT access tokens, JWKS, rotating refresh tokens, logout, `/me`, and
+OAuth 2.0 client-credentials clients for bots. No email dependency, password
+recovery, MFA, key-rotation UI, or OIDC provider surface yet.
 
 ## Role and boundaries
 
@@ -26,10 +26,10 @@ flowchart LR
     C -->|"public, no auth"| MD["market-data"]
 
     subgraph IDSVC["identity"]
-        API["axum /v1/auth/* + /.well-known/jwks.json"]
+        API["axum /v1/auth/* · /v1/oauth/* · /.well-known/jwks.json"]
         KEYS["Ed25519 signing key + JWKS"]
-        SEC["Argon2id password hashing + refresh hashes"]
-        DB[("PostgreSQL<br/>users + refresh_tokens")]
+        SEC["Argon2id passwords · client/refresh hashes"]
+        DB[("PostgreSQL<br/>users · refresh_tokens · oauth_clients")]
     end
 
     ID --> API --> SEC --> DB
@@ -57,11 +57,37 @@ flowchart LR
 - Header carries `kid`; JWKS exposes `kty=OKP`, `crv=Ed25519`, `alg=EdDSA`,
   `use=sig`, `x`, `kid`.
 - Claims: `iss`, `sub` (participant), `aud=exchange`, `scope="read trade"`,
-  `exp`, `iat`, `jti`.
+  `exp`, `iat`, `jti`, and optional `client_id` for OAuth client tokens.
+- User login/refresh tokens omit `client_id`; OAuth client tokens set `sub` to
+  the owning user's participant ID and include `client_id`.
 - Default access TTL: 15 minutes. Verifiers enforce issuer, audience, expiry,
   allowed algorithm, and a default 30s leeway.
 - Access JWTs are stateless; logout/revocation invalidates refresh tokens, not
   already-issued access tokens (short TTL bounds the window).
+
+### OAuth clients (client credentials)
+
+- A registered user creates clients with their user Bearer JWT:
+  - `POST /v1/oauth/clients {name, scopes?}` -> `201` with
+    `client_id` (`cli_...`), one-time `client_secret`, name, scopes,
+    `created_at`. Omitted scopes inherit the owner's scopes; explicit scopes
+    must be a non-empty subset of owner scopes (`read`, `trade`).
+  - `GET /v1/oauth/clients` lists active clients without secrets.
+  - `DELETE /v1/oauth/clients/{client_id}` soft-revokes an owned client.
+  - Client-issued JWTs are rejected on management endpoints (`403 forbidden`);
+    only user tokens manage clients.
+- Bots obtain an access JWT at `POST /v1/oauth/token`:
+  - HTTP Basic `client_id:client_secret` (RFC 7617) plus
+    `application/x-www-form-urlencoded` `grant_type=client_credentials` and
+    optional `scope` subset.
+  - Successful response: `access_token`, `token_type=Bearer`, `expires_in`,
+    `scope`; no `refresh_token` per RFC 6749 §4.4.3.
+  - Standard OAuth errors: `invalid_request`, `invalid_client`,
+    `unsupported_grant_type`, `invalid_scope`.
+- Secrets are 256-bit random values shown once; only SHA-256 hashes are stored
+  and compared with constant-time equality.
+- Revocation blocks future token issuance immediately; already-issued JWTs stay
+  valid until `exp` (15 minutes default).
 
 ### Refresh tokens and logout
 
@@ -84,9 +110,16 @@ PostgreSQL tables from `apps/identity/migrations/0001_init.sql`:
 - `refresh_tokens(id PK, family_id, participant_id FK, token_hash UNIQUE,
   expires_at, revoked_at, replaced_by, created_at)` plus family/participant
   indexes.
+- `oauth_clients(client_id PK, owner_participant_id FK, name, secret_hash,
+  scopes, created_at, revoked_at)` plus owner index.
 
 Migrations run idempotently on startup. Refresh operations use a transaction
 with `SELECT ... FOR UPDATE` so concurrent rotation/reuse cannot race.
+
+For local dev/E2E only, optional `IDENTITY_SEED_CLIENTS` bootstraps OAuth
+clients and their non-login owner users at startup (secrets are hashed, never
+logged). It is empty/unset in production; E2E uses it so app scenarios exchange
+seeded client credentials instead of registering/logging in users.
 
 ## Service verification and failure model
 
@@ -96,6 +129,9 @@ with `SELECT ... FOR UPDATE` so concurrent rotation/reuse cannot race.
 - Verifiers fetch JWKS lazily, cache keys in memory, and refresh on an unknown
   `kid` with a 30s cooldown.
 - No network call is required per request once keys are cached.
+- User and OAuth client JWTs use the same signature/issuer/audience/scopes
+  checks; `Principal.client_id` distinguishes client tokens for management
+  endpoints.
 - Missing/invalid/expired token → `AuthError::InvalidToken`; JWKS unavailable
   with no cached keys → `AuthError::Unavailable`.
 - Gateway maps these to `401 unauthorized` / `503 service_unavailable` and
@@ -112,6 +148,8 @@ with `SELECT ... FOR UPDATE` so concurrent rotation/reuse cannot race.
 | Identity unavailable during login/refresh | request fails; no new tokens |
 | Identity unavailable to verifier with cached JWKS | existing tokens still verify offline |
 | Identity unavailable to verifier with no cached keys | gateway `503`; private WS `1013 auth_unavailable`; fail closed |
+| OAuth client revoked | future `/v1/oauth/token` requests get `401 invalid_client`; existing JWT valid until `exp` |
+| OAuth scope escalation | `400 invalid_scope` / `400 invalid_request` when creating client or requesting token |
 | Identity signing key file missing | local dev generates and persists; non-dev should inject secret |
 | Identity service restart | key persists via data volume; existing sessions/refresh rows survive via PostgreSQL |
 

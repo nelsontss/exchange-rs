@@ -13,8 +13,9 @@ venue.
 The system is a set of independent deployable processes (apps) sharing domain
 vocabulary and a wire contract (crates):
 
-- **Identity provider** — user registry, password login, JWT/JWKS issuance,
-  refresh tokens and logout backed by PostgreSQL.
+- **Identity provider** — user registry, password login, OAuth clients for bots
+  (client-credentials), JWT/JWKS issuance, refresh tokens and logout backed by
+  PostgreSQL.
 - **Order gateway** — client REST, JWT auth/scope checks, validation, routing.
 - **Engine pods** — symbols sharded across pods; one actor, engine, WAL and
   checkpoint per symbol. One writer per symbol.
@@ -119,7 +120,14 @@ error mapping/decimal conversion are implemented. `identity` registers users
 Ed25519 JWT access tokens with `iss`/`sub`/`aud`/`scope`/`exp`/`iat`/`jti` and
 serves JWKS. Refresh tokens are opaque, stored hashed, rotated in a token
 family, reuse-revoked, and revoked on logout; `/v1/auth/me` verifies Bearer
-tokens. Signing keys persist in `IDENTITY_DATA_DIR` for dev or come from
+tokens. Registered users manage OAuth clients (`POST/GET/DELETE
+/v1/oauth/clients*` with user JWT) for bots; bots exchange client credentials at
+`POST /v1/oauth/token` (Basic auth + client_credentials, scoped subset, no
+refresh token) for JWTs with owner `sub` and `client_id`, accepted by the same
+protected-API verifiers. Client tokens cannot manage clients. Revoking a client
+blocks future token issuance while issued JWTs expire normally.
+`IDENTITY_SEED_CLIENTS` is dev/E2E-only and seeds clients without login.
+Signing keys persist in `IDENTITY_DATA_DIR` for dev or come from
 `IDENTITY_SIGNING_KEY`; non-dev must inject secrets.
 `market-data` is a public-only read service consuming best-effort
 `market.events`: it lazily seeds `orderbook-l2` books via engine-pod
@@ -163,7 +171,8 @@ first slice is actually being built.
 - Never log passwords, refresh tokens, signing keys or Authorization headers;
   store passwords only as Argon2id PHC hashes and refresh tokens only as hashes.
 - JWT verification in gateways/services uses `exchange-auth` with cached JWKS;
-  identity is not on the order ack path.
+  identity is not on the order ack path. OAuth client secrets are shown once and
+  stored only hashed; client tokens use the same verifier and carry `client_id`.
 
 ## Commands
 

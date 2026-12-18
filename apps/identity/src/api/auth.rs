@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
-use exchange_auth::{AuthError, Scopes};
+use exchange_auth::{AuthError, Principal, Scope, Scopes};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
@@ -57,6 +57,8 @@ struct MeResponse {
     participant_id: String,
     username: String,
     scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
 }
 
 fn json_rejection(_rejection: JsonRejection) -> ApiError {
@@ -319,30 +321,62 @@ pub(crate) async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let Some(token) = bearer_token(&headers) else {
-        return Err(ApiError::unauthorized("missing bearer token"));
-    };
-    let principal = match state.verifier.verify(token).await {
-        Ok(principal) => principal,
-        Err(AuthError::InvalidToken) => {
-            return Err(ApiError::unauthorized("invalid bearer token"));
-        }
-        Err(AuthError::Unavailable) => return Err(ApiError::service_unavailable()),
-    };
+    let principal = authenticate(&state, &headers).await?;
     let user = store::find_user_by_participant(&state.pool, principal.participant.as_str())
         .await
         .map_err(internal_db)?
         .ok_or_else(|| ApiError::unauthorized("unknown participant"))?;
-    let scopes = user.scopes.split_whitespace().map(str::to_string).collect();
     Ok((
         StatusCode::OK,
         Json(MeResponse {
             participant_id: user.participant_id,
             username: user.username,
-            scopes,
+            scopes: scope_names(principal.scopes),
+            client_id: principal.client_id,
         }),
     )
         .into_response())
+}
+
+/// Authenticates any valid user or OAuth-client Bearer JWT.
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(ApiError::unauthorized("missing bearer token"));
+    };
+    match state.verifier.verify(token).await {
+        Ok(principal) => Ok(principal),
+        Err(AuthError::InvalidToken) => Err(ApiError::unauthorized("invalid bearer token")),
+        Err(AuthError::Unavailable) => Err(ApiError::service_unavailable()),
+    }
+}
+
+/// Authenticates a human user access token; OAuth client tokens may not manage clients.
+pub(crate) async fn require_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
+    let principal = authenticate(state, headers).await?;
+    if principal.client_id.is_some() {
+        return Err(ApiError::forbidden(
+            "user access token required for OAuth client management",
+        ));
+    }
+    Ok(principal)
+}
+
+/// Converts a scope bitmask into the client API array form.
+pub(crate) fn scope_names(scopes: Scopes) -> Vec<String> {
+    let mut names = Vec::new();
+    if scopes.contains(Scope::Read) {
+        names.push(exchange_auth::SCOPE_READ.to_string());
+    }
+    if scopes.contains(Scope::Trade) {
+        names.push(exchange_auth::SCOPE_TRADE.to_string());
+    }
+    names
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

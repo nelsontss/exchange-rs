@@ -88,7 +88,9 @@ temporary boundaries:
   (tick, lot, limits, price band), `request_id`/identifier syntax, rate limits.
   Invalid requests never reach a pod and are not sequenced/retried as commands.
   Verifier key backend unavailable with no cached JWKS returns `503
-  service_unavailable` (fail closed).
+  service_unavailable` (fail closed). JWT verification is identical for user
+  access tokens and OAuth client-credentials tokens (bot tokens carry optional
+  `client_id` and `sub` = owner participant).
 - Internal command values are integer ticks/lots; floating point is never used
   for money.
 - Symbol metadata and `symbol → pod/epoch` routing come from control-plane

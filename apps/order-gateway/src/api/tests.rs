@@ -92,6 +92,7 @@ impl TokenVerifier for TestVerifier {
             participant: ParticipantId::new(participant),
             scopes,
             expires_at: u64::MAX,
+            client_id: None,
         })
     }
 }

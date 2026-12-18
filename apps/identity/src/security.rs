@@ -41,6 +41,20 @@ pub fn hash_token(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+/// Compares two strings without short-circuiting on differing bytes.
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
 /// Derives a stable key id from a public key.
 pub fn key_id_for(public_key: &[u8]) -> String {
     let digest = Sha256::digest(public_key);
@@ -123,5 +137,7 @@ mod tests {
         assert!(random_participant_id().expect("id").starts_with("acct_"));
         assert_eq!(hash_token(&first), hash_token(&first));
         assert_ne!(hash_token(&first), hash_token(&second));
+        assert!(constant_time_eq("same", "same"));
+        assert!(!constant_time_eq("same", "different"));
     }
 }

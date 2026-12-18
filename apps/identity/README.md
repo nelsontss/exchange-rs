@@ -1,8 +1,8 @@
 # identity
 
 Identity provider for exchange clients: user registration, password login,
-short-lived Ed25519 JWT access tokens, JWKS, rotating refresh tokens, and
-logout/revocation. Architecture rationale lives in
+short-lived Ed25519 JWT access tokens, JWKS, rotating refresh tokens, logout,
+and OAuth clients for bots using the OAuth 2.0 client-credentials grant. Architecture rationale lives in
 [../../docs/components/identity.md](../../docs/components/identity.md); the
 client API is in [../../docs/api.md](../../docs/api.md).
 
@@ -10,7 +10,9 @@ client API is in [../../docs/api.md](../../docs/api.md).
 
 ```text
 apps/identity/
-  migrations/0001_init.sql  PostgreSQL users + refresh_tokens schema
+  migrations/
+    0001_init.sql         PostgreSQL users + refresh_tokens schema
+    0002_oauth_clients.sql OAuth client ownership/secret hashes/scopes
   src/
     main.rs                 tracing, env config, state init, axum server
     lib.rs                  module wiring + public startup API
@@ -21,7 +23,8 @@ apps/identity/
     state.rs                shared AppState + startup initialization
     api/
       mod.rs                router (/v1/auth/*, JWKS, /v1/health)
-      auth.rs               register/login/refresh/logout/me
+      auth.rs               register/login/refresh/logout/me + user auth helper
+      oauth.rs              client create/list/revoke + client_credentials token
       http.rs               JWKS + health JSON
       error.rs              API error envelope
 ```
@@ -45,11 +48,12 @@ Local defaults live in [`dev.env`](dev.env).
 | `IDENTITY_DATA_DIR` | `.dev/identity` | local signing-key persistence directory |
 | `IDENTITY_SIGNING_KEY` | unset | optional base64url 32-byte Ed25519 seed override |
 | `IDENTITY_KEY_ID` | derived from public key | optional JWT/JWKS `kid` |
+| `IDENTITY_SEED_CLIENTS` | unset | dev/test-only seeded OAuth clients (`client_id:client_secret:participant_id:scopes;...`) |
 
 In Compose, `IDENTITY_DATA_DIR=/var/lib/identity` uses the `identity-data`
 volume and `IDENTITY_DATABASE_URL` targets the Compose `postgres` service.
 Non-dev deployments should supply `IDENTITY_SIGNING_KEY` from secrets instead
-of relying on a generated file.
+of relying on a generated file, and leave `IDENTITY_SEED_CLIENTS` unset.
 
 ## HTTP API
 
@@ -58,6 +62,12 @@ of relying on a generated file.
 - `POST /v1/auth/refresh` `{refresh_token}` -> rotated access + refresh tokens
 - `POST /v1/auth/logout` `{refresh_token}` -> `204`, revokes the refresh-token family
 - `GET /v1/auth/me` (Bearer JWT) -> `{participant_id, username, scopes}`
+- `POST /v1/oauth/clients` (user Bearer JWT) `{name, scopes?}` -> `201`
+  with one-time `client_secret`
+- `GET /v1/oauth/clients` (user Bearer JWT) -> active clients without secrets
+- `DELETE /v1/oauth/clients/{client_id}` (user Bearer JWT) -> `204`, revokes client
+- `POST /v1/oauth/token` (HTTP Basic `client_id:client_secret`, form
+  `grant_type=client_credentials&scope=...`) -> JWT access token; no refresh token
 - `GET /.well-known/jwks.json` -> EdDSA/Ed25519 public JWKS
 - `GET /v1/health`
 
@@ -88,6 +98,27 @@ TOKEN=$(curl -sS -X POST http://127.0.0.1:8084/v1/auth/login \
 
 Use `Authorization: Bearer $TOKEN` on the order gateway and
 `{"op":"auth","token":"$TOKEN"}` on `/v1/ws/private`.
+
+Create an OAuth client for a bot with the user token, then exchange its
+credentials for a bot JWT:
+
+```sh
+CLIENT=$(curl -sS -X POST http://127.0.0.1:8084/v1/oauth/clients \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"market-maker-bot","scopes":["read","trade"]}')
+CLIENT_ID=$(printf '%s' "$CLIENT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_id"])')
+CLIENT_SECRET=$(printf '%s' "$CLIENT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_secret"])')
+
+BOT_TOKEN=$(curl -sS -X POST http://127.0.0.1:8084/v1/oauth/token \
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -d 'grant_type=client_credentials' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+```
+
+Local dev/E2E can optionally pre-seed dev-only clients with
+`IDENTITY_SEED_CLIENTS`; leave it unset in production.
 
 ## Tests
 

@@ -1,9 +1,12 @@
 //! Environment-based configuration for the identity service.
 
+use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use exchange_auth::Scopes;
 
 /// Default HTTP listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8084";
@@ -21,6 +24,31 @@ pub const DEFAULT_REFRESH_TTL_SECONDS: u64 = 2_592_000;
 pub const DEFAULT_LEEWAY_SECONDS: u64 = 30;
 /// Default local directory for persisted signing-key material.
 pub const DEFAULT_DATA_DIR: &str = ".dev/identity";
+
+/// Development/test-only OAuth client seeded at startup.
+#[derive(Clone)]
+pub struct SeedClient {
+    /// OAuth client id.
+    pub client_id: String,
+    /// OAuth client secret (hashed before storage).
+    pub client_secret: String,
+    /// Owner participant id.
+    pub participant_id: String,
+    /// Scopes granted to the client; must be a subset of owner scopes.
+    pub scopes: Scopes,
+}
+
+impl fmt::Debug for SeedClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SeedClient")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("participant_id", &self.participant_id)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
 
 /// Identity service configuration.
 #[derive(Clone)]
@@ -45,6 +73,8 @@ pub struct IdentityConfig {
     pub signing_key: Option<String>,
     /// Optional explicit key id (`IDENTITY_KEY_ID`).
     pub key_id: Option<String>,
+    /// Development/test-only seeded OAuth clients (`IDENTITY_SEED_CLIENTS`).
+    pub seed_clients: Vec<SeedClient>,
 }
 
 impl fmt::Debug for IdentityConfig {
@@ -64,6 +94,10 @@ impl fmt::Debug for IdentityConfig {
                 &self.signing_key.as_ref().map(|_| "<redacted>"),
             )
             .field("key_id", &self.key_id)
+            .field(
+                "seed_clients",
+                &format!("{} seeded", self.seed_clients.len()),
+            )
             .finish()
     }
 }
@@ -89,6 +123,7 @@ impl IdentityConfig {
         let data_dir = env_path("IDENTITY_DATA_DIR", DEFAULT_DATA_DIR);
         let signing_key = optional_env("IDENTITY_SIGNING_KEY");
         let key_id = optional_env("IDENTITY_KEY_ID");
+        let seed_clients = parse_seed_clients(optional_env("IDENTITY_SEED_CLIENTS").as_deref())?;
         Ok(Self {
             bind_addr,
             database_url,
@@ -100,6 +135,7 @@ impl IdentityConfig {
             data_dir,
             signing_key,
             key_id,
+            seed_clients,
         })
     }
 }
@@ -125,6 +161,62 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+fn parse_seed_clients(raw: Option<&str>) -> Result<Vec<SeedClient>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut clients = Vec::new();
+    let mut client_ids = HashSet::new();
+    for (index, entry) in raw
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .enumerate()
+    {
+        let mut parts = entry.splitn(4, ':');
+        let client_id = parts.next().unwrap_or_default().trim();
+        let client_secret = parts.next().unwrap_or_default().trim();
+        let participant_id = parts.next().unwrap_or_default().trim();
+        let scopes_raw = parts.next().unwrap_or_default().trim();
+        if client_id.is_empty()
+            || client_secret.is_empty()
+            || participant_id.is_empty()
+            || scopes_raw.is_empty()
+            || parts.next().is_some()
+        {
+            return Err(format!(
+                "invalid IDENTITY_SEED_CLIENTS entry {}: expected client_id:client_secret:participant_id:scopes",
+                index + 1
+            ));
+        }
+        let scopes = Scopes::parse_claim(scopes_raw).map_err(|_| {
+            format!(
+                "invalid IDENTITY_SEED_CLIENTS scopes in entry {}",
+                index + 1
+            )
+        })?;
+        if scopes == Scopes::none() {
+            return Err(format!(
+                "invalid IDENTITY_SEED_CLIENTS scopes in entry {}",
+                index + 1
+            ));
+        }
+        if !client_ids.insert(client_id.to_string()) {
+            return Err(format!(
+                "duplicate client_id in IDENTITY_SEED_CLIENTS entry {}",
+                index + 1
+            ));
+        }
+        clients.push(SeedClient {
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            participant_id: participant_id.to_string(),
+            scopes,
+        });
+    }
+    Ok(clients)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,9 +234,34 @@ mod tests {
             data_dir: PathBuf::from(".dev/identity"),
             signing_key: Some("secret-seed-material".to_string()),
             key_id: None,
+            seed_clients: vec![SeedClient {
+                client_id: "cli_test".to_string(),
+                client_secret: "super-secret-client".to_string(),
+                participant_id: "acct_test".to_string(),
+                scopes: Scopes::read(),
+            }],
         };
         let debug = format!("{config:?}");
         assert!(!debug.contains("secret-seed-material"));
+        assert!(!debug.contains("super-secret-client"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn parses_seed_clients_and_rejects_invalid_entries() {
+        let clients = parse_seed_clients(Some(
+            "cli_bot:secret-1:acct_bot:read trade; cli_read:secret-2:acct_ro:read",
+        ))
+        .expect("clients");
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].client_id, "cli_bot");
+        assert_eq!(clients[0].participant_id, "acct_bot");
+        assert_eq!(clients[0].scopes, Scopes::all());
+        assert_eq!(clients[1].scopes, Scopes::read());
+        assert!(parse_seed_clients(None).expect("none").is_empty());
+        assert!(parse_seed_clients(Some("")).expect("empty").is_empty());
+        assert!(parse_seed_clients(Some("missing")).is_err());
+        assert!(parse_seed_clients(Some("cli:s:p:admin")).is_err());
+        assert!(parse_seed_clients(Some("cli:s:p:read;cli:s2:p2:read")).is_err());
     }
 }

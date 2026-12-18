@@ -11,8 +11,8 @@ node-loss fallback plus public `market.events` and private `private.reports`
 projection per symbol. `order-gateway` exposes a basic REST scaffold
 (`POST /v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`)
 against one pod and requires a Bearer JWT with `trade` scope. `identity` owns
-registration, password login, Ed25519 JWT issuance/JWKS, refresh rotation and
-logout backed by PostgreSQL. `market-data` is the public-only service: it
+registration, password login, OAuth clients for bots (client-credentials JWT
+issuance), Ed25519 JWT/JWKS, refresh rotation and logout backed by PostgreSQL. `market-data` is the public-only service: it
 consumes `market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
 snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
 `/v1/ws/market` without authentication. `private-market-data` consumes

@@ -123,6 +123,9 @@ pub struct Claims {
     pub iat: u64,
     /// Unique token id.
     pub jti: String,
+    /// OAuth client id for client-credentials tokens; omitted for user tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 impl Claims {
@@ -149,6 +152,8 @@ pub struct Principal {
     pub scopes: Scopes,
     /// Token expiration time (Unix seconds).
     pub expires_at: u64,
+    /// OAuth client id when the token was issued to an OAuth client.
+    pub client_id: Option<String>,
 }
 
 /// Why a token could not be accepted.
@@ -203,6 +208,7 @@ impl VerifierConfig {
             participant,
             scopes,
             expires_at: claims.exp,
+            client_id: claims.client_id,
         })
     }
 }
@@ -435,6 +441,7 @@ mod tests {
             exp,
             iat: now,
             jti: "jti-1".to_string(),
+            client_id: None,
         }
     }
 
@@ -455,6 +462,7 @@ mod tests {
         assert_eq!(principal.participant, ParticipantId::new("acct_1"));
         assert!(principal.scopes.contains(Scope::Read));
         assert!(principal.scopes.contains(Scope::Trade));
+        assert_eq!(principal.client_id, None);
     }
 
     #[tokio::test]
@@ -485,6 +493,24 @@ mod tests {
             verifier.verify(&token).await.unwrap_err(),
             AuthError::InvalidToken
         );
+    }
+
+    #[tokio::test]
+    async fn verifies_client_token_with_client_id_and_scoped_claims() {
+        let (encoding, decoding) = key_pair();
+        let claims = Claims {
+            sub: "acct_owner".to_string(),
+            scope: "read".to_string(),
+            client_id: Some("cli_bot".to_string()),
+            ..claims(now(), now() + 600, "read")
+        };
+        let token = encode_claims(&claims, &encoding, "k1").expect("token");
+        let verifier = StaticTokenVerifier::new(decoding, config("http://identity", "exchange", 0));
+        let principal = verifier.verify(&token).await.expect("verified");
+        assert_eq!(principal.participant, ParticipantId::new("acct_owner"));
+        assert!(principal.scopes.contains(Scope::Read));
+        assert!(!principal.scopes.contains(Scope::Trade));
+        assert_eq!(principal.client_id.as_deref(), Some("cli_bot"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ flowchart LR
     CP["Control plane<br/>placement · epochs · presence"]
     IDP["Identity provider<br/>JWT + JWKS"]
 
-    C -->|"register/login<br/>Bearer JWT / auth frame"| IDP
+    C -->|"register/login/client_credentials<br/>Bearer JWT / auth frame"| IDP
     IDP -.->|"JWKS"| OG
     IDP -.->|"JWKS"| PMD
     C -->|"REST commands · Bearer JWT"| OG
@@ -69,11 +69,12 @@ projected views. No component reads another component's mutable state.
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ identity provider | register/login/refresh/logout/me REST + public JWKS | TLS | issues Ed25519 JWT access tokens + rotating refresh tokens |
+| Client ↔ identity provider | register/login/refresh/logout/me + OAuth client management/token REST + public JWKS | TLS | issues Ed25519 JWT access tokens + rotating refresh tokens; bots use client_credentials and no refresh token |
 | Client ↔ order gateway | REST submit/cancel/queries with Bearer JWT | TLS | order entry is REST + `trade` scope; session pinned to one gateway |
 | Client ↔ private market-data service | private WebSocket with `auth` JWT frame | TLS | `read` scope; JWT checked at handshake; live-only reports |
 | Client ↔ public market-data service | public REST + WebSocket | TLS | snapshots, deltas, trades; unauthenticated; no order entry |
 | Identity → gateway/private market-data | JWKS HTTP(S) | TCP | verifiers cache keys offline; identity not on ack path |
+| Bot/OAuth client → identity → protected APIs | client_credentials JWT Bearer | TLS | same JWT verifier and scopes as user tokens; OAuth tokens carry `client_id` but resolve participant from owner `sub` |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, Unix socket when co-located | commands + RPC response; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections/WAL fallback; `acks=all`, idempotent producer |
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for authenticated live WS delivery |

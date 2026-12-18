@@ -182,10 +182,8 @@ async fn run_scenario() -> Result<(), String> {
         &logs_dir.join("market-data-identity.log"),
     )?;
     common::wait_health(&client, &identity_url, Duration::from_secs(20)).await?;
-    let md1 =
-        common::register_and_login(&client, &identity_url, "md_acct1", "password-123").await?;
-    let md2 =
-        common::register_and_login(&client, &identity_url, "md_acct2", "password-123").await?;
+    let md1 = common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_1).await?;
+    let md2 = common::seeded_client_session(&client, &identity_url, common::E2E_CLIENT_2).await?;
 
     let _pod = ProcessGuard::spawn(
         "market-data engine-pod",

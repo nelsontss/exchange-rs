@@ -67,6 +67,29 @@ impl SigningKeys {
         scopes: Scopes,
         now_secs: u64,
     ) -> Result<(String, u64), String> {
+        self.issue_access_inner(config, participant, scopes, now_secs, None)
+    }
+
+    /// Issues a short-lived JWT access token for an OAuth client acting for its owner.
+    pub fn issue_client_access(
+        &self,
+        config: &IdentityConfig,
+        participant: &ParticipantId,
+        scopes: Scopes,
+        now_secs: u64,
+        client_id: &str,
+    ) -> Result<(String, u64), String> {
+        self.issue_access_inner(config, participant, scopes, now_secs, Some(client_id))
+    }
+
+    fn issue_access_inner(
+        &self,
+        config: &IdentityConfig,
+        participant: &ParticipantId,
+        scopes: Scopes,
+        now_secs: u64,
+        client_id: Option<&str>,
+    ) -> Result<(String, u64), String> {
         let ttl = config.access_ttl.as_secs();
         let claims = Claims {
             iss: config.issuer.clone(),
@@ -76,6 +99,7 @@ impl SigningKeys {
             exp: now_secs + ttl,
             iat: now_secs,
             jti: security::random_id("jti")?,
+            client_id: client_id.map(str::to_string),
         };
         let token = encode_claims(&claims, &self.encoding_key, &self.kid)?;
         Ok((token, ttl))
@@ -152,6 +176,7 @@ mod tests {
             data_dir,
             signing_key: None,
             key_id: None,
+            seed_clients: Vec::new(),
         }
     }
 
@@ -190,5 +215,30 @@ mod tests {
         assert_eq!(decoded.aud, "exchange");
         assert_eq!(decoded.scope, "read trade");
         assert_eq!(decoded.exp, now + 900);
+        assert_eq!(decoded.client_id, None);
+    }
+
+    #[test]
+    fn issues_client_claims_with_client_id_and_owner_subject() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config(dir.path().to_path_buf(), "http://identity");
+        let keys = SigningKeys::load(&config).expect("keys");
+        let now = now_secs();
+        let (token, ttl) = keys
+            .issue_client_access(
+                &config,
+                &ParticipantId::new("acct_owner"),
+                Scopes::read(),
+                now,
+                "cli_bot",
+            )
+            .expect("token");
+        assert_eq!(ttl, 900);
+        let decoded = jsonwebtoken::dangerous::insecure_decode::<Claims>(&token)
+            .expect("claims")
+            .claims;
+        assert_eq!(decoded.sub, "acct_owner");
+        assert_eq!(decoded.scope, "read");
+        assert_eq!(decoded.client_id.as_deref(), Some("cli_bot"));
     }
 }
