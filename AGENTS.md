@@ -13,11 +13,13 @@ venue.
 The system is a set of independent deployable processes (apps) sharing domain
 vocabulary and a wire contract (crates):
 
-- **Order gateway** — client REST/private WebSocket, auth, validation, routing.
+- **Order gateway** — client REST, auth, validation, routing.
 - **Engine pods** — symbols sharded across pods; one actor, engine, WAL and
   checkpoint per symbol. One writer per symbol.
-- **Market-data gateway / book builders** — consume projected events, serve
-  public WebSocket snapshots and deltas.
+- **Public market-data service / book builders** — consume `market.events`,
+  serve public WebSocket snapshots and deltas.
+- **Private market-data service** — consume `private.reports`, authenticate
+  participants and stream live private execution reports.
 - **Control plane** — symbol registry, symbol-to-pod assignment, epochs/leases.
 - **Consumers** — archive, charts/analytics, replay/audit.
 
@@ -49,17 +51,19 @@ Cargo.toml            virtual workspace (edition 2024, resolver 3, shared lints/
 crates/               reusable library crates
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
+  exchange-api/       client JSON message builders + shared WebSocket session helpers
 apps/                 deployable binaries (one process per app)
   engine-pod/         symbol actors with WAL around the matching engine + gRPC services
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
   market-data/        public-only market.events consumer + REST snapshot + live WS
+  private-market-data/ private.reports consumer + authenticated private WS
 tests/
-  e2e/                ignored full-stack E2E crate (gateway + pod + market-data + Kafka + S3)
+  e2e/                ignored full-stack E2E crate (gateway + pod + market-data + private-market-data + Kafka + S3)
 docs/                 system design and client API
 ```
 
-Current state: `exchange-domain`, `exchange-proto`, `engine-pod`,
-`order-gateway` and `market-data` exist.
+Current state: `exchange-domain`, `exchange-proto`, `exchange-api`,
+`engine-pod`, `order-gateway`, `market-data` and `private-market-data` exist.
 `engine-pod` has a transport-free `Pod` that routes each symbol to its own
 actor thread and bounded mailbox; each actor exclusively owns a `MatchingSymbolEngine`
 (the `SymbolEngine` impl: matching engine + order registry) and a segmented per-symbol WAL. Each command is
@@ -112,9 +116,18 @@ cached snapshots from memory, and streams live-only public `delta`/`trade`
 WebSocket events on `/v1/ws/market` (unloaded symbols work; dropped events
 surface as offset gaps and re-seed on snapshot; no snapshot push/`after`
 replay; slow consumers close `1013`).
-Idempotency table, OAuth/pod selection, presence-based private report
-routing/WS gateway, and epoch fencing are still future work. New apps and
-crates should be added only when their first slice is actually being built.
+`private-market-data` consumes `private.reports` at current end offsets and
+serves authenticated `/v1/ws/private` with a `TokenVerifier` seam for a
+temporary `PRIVATE_DATA_DEV_TOKENS` map (`auth_ok` after 4401/4408 failure
+handling, participant-only routing via per-participant bounded broadcast channels,
+slow-consumer close `1013`,
+live-only reports). Idempotency table, OAuth/JWT token verification, pod
+selection, presence-based report routing, persisted report REST resources and
+epoch fencing are still future work. Public/private JSON message formatting
+and shared WebSocket transport (`WsSession`, cancellation/queue/broadcast
+outbound, write/idle timeouts) live in `exchange-api`; decimal/symbol specs
+live in `exchange-domain::money`. New apps
+and crates should be added only when their first slice is actually being built.
 
 ## Conventions
 

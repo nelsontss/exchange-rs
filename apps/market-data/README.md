@@ -20,7 +20,6 @@ apps/market-data/src/
     mod.rs                AppState + router wiring
     http.rs               /v1/book/{symbol} lazy snapshot + /v1/health
     ws.rs                 /v1/ws/market live-only WebSocket protocol
-    messages.rs           JSON message protocol + RFC3339 formatting
   market/
     mod.rs
     book.rs               orderbook-l2 book projection + snapshot helpers
@@ -31,6 +30,10 @@ apps/market-data/src/
     mod.rs
     kafka.rs              always-on market.events consumer at end offsets
 ```
+
+Shared JSON message formatting (`exchange_api::messages`) and the WebSocket
+session transport (`exchange_api::ws`: bounded outbound queue, cancellation,
+ping/pong, idle/write timeouts) live in `crates/exchange-api`.
 
 ## Configuration
 

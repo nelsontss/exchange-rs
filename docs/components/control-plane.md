@@ -9,7 +9,7 @@ and placement; it must never be on the order ack path.
 flowchart LR
     CP["Control plane<br/>symbol registry · config · placement · epochs"]
     PRES["Presence service<br/>participant → gateway/session"]
-    GW["Order / private WS gateways"]
+    GW["Order gateway / market-data services"]
     PODS["Engine pods"]
     OBJ[("Checkpoint object store")]
     K[("Kafka")]

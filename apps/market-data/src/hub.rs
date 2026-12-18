@@ -1,19 +1,19 @@
 //! Shared per-symbol state, lazy book loading, and live WebSocket fan-out.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use exchange_proto::exchange::v1::MarketEventEnvelope;
-use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
-use crate::api::messages::{BookSnapshotView, event_messages, snapshot_view};
 use crate::config::MarketDataConfig;
 use crate::engine::EngineSnapshotClient;
 use crate::market::book::{ApplyStatus, BookData};
+use exchange_api::messages::{BookSnapshotView, event_messages, snapshot_view};
 use exchange_domain::SymbolSpec;
+use tokio_util::sync::CancellationToken;
 
 /// Channel bitmask: `book` updates.
 pub const CHANNEL_BOOK: u8 = 0b01;
@@ -27,36 +27,6 @@ pub enum SnapshotError {
     UnknownSymbol,
     /// Snapshot gRPC or book seeding failed.
     ServiceUnavailable,
-}
-
-/// Per-connection slow-consumer signal shared by hub and handler.
-#[derive(Debug, Default)]
-pub struct SlowSignal {
-    slow: AtomicBool,
-    notify: Notify,
-}
-
-impl SlowSignal {
-    /// Creates a fresh signal.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns whether the connection has been marked slow.
-    pub fn is_slow(&self) -> bool {
-        self.slow.load(Ordering::Acquire)
-    }
-
-    /// Marks the connection slow and wakes its handler.
-    pub fn mark_slow(&self) {
-        self.slow.store(true, Ordering::Release);
-        self.notify.notify_one();
-    }
-
-    /// Waits until marked slow.
-    pub async fn wait_slow(&self) {
-        self.notify.notified().await;
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +46,7 @@ struct BookSlot {
 struct Subscriber {
     channels: u8,
     sender: mpsc::Sender<Arc<str>>,
-    slow: Arc<SlowSignal>,
+    cancel: CancellationToken,
 }
 
 struct SymbolEntry {
@@ -197,7 +167,7 @@ impl Hub {
         }
         let mut subscribers = entry.subscribers.lock().expect("subscribers lock");
         subscribers.retain(|_, subscriber| {
-            if subscriber.slow.is_slow() {
+            if subscriber.cancel.is_cancelled() {
                 return false;
             }
             let message = if subscriber.channels & CHANNEL_BOOK != 0 {
@@ -219,7 +189,7 @@ impl Hub {
             match sent {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    subscriber.slow.mark_slow();
+                    subscriber.cancel.cancel();
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -235,7 +205,7 @@ impl Hub {
         symbol: &str,
         channels: u8,
         sender: mpsc::Sender<Arc<str>>,
-        slow: Arc<SlowSignal>,
+        cancel: CancellationToken,
     ) -> Result<(), String> {
         let entry = self
             .entries
@@ -247,7 +217,7 @@ impl Hub {
             Subscriber {
                 channels,
                 sender,
-                slow,
+                cancel,
             },
         );
         Ok(())
@@ -458,13 +428,13 @@ mod tests {
     async fn fanout_works_for_unloaded_symbol_and_marks_slow_consumer() {
         let hub = test_hub();
         let (tx, mut rx) = mpsc::channel(1);
-        let slow = Arc::new(SlowSignal::new());
-        hub.subscribe(1, "sub-1", "BTC-USD", CHANNEL_BOOK, tx, slow.clone())
+        let cancel = CancellationToken::new();
+        hub.subscribe(1, "sub-1", "BTC-USD", CHANNEL_BOOK, tx, cancel.clone())
             .expect("subscribe");
 
         hub.handle_event(level_event(1));
         hub.handle_event(level_event(2));
-        assert!(slow.is_slow());
+        assert!(cancel.is_cancelled());
         let message = rx.recv().await.expect("first message");
         assert!(message.contains("\"type\":\"delta\""));
         assert!(
@@ -474,7 +444,7 @@ mod tests {
                 "SOL-USD",
                 CHANNEL_BOOK,
                 mpsc::channel(1).0,
-                slow
+                cancel
             )
             .is_err()
         );

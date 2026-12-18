@@ -1,7 +1,6 @@
 //! Public HTTP and WebSocket API surface.
 
 pub(crate) mod http;
-pub(crate) mod messages;
 pub(crate) mod ws;
 
 use std::sync::Arc;

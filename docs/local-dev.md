@@ -1,8 +1,8 @@
 # Local development
 
 Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store and
-Kafka UI. Interaction is direct gRPC for now; the order gateway/REST API and
-WebSocket consumers are future apps.
+Kafka UI, plus the order-gateway REST scaffold, public market-data service and
+private market-data WebSocket service.
 
 ## Prerequisites
 
@@ -23,6 +23,7 @@ WebSocket consumers are future apps.
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) | `127.0.0.1:50051` | optional containerized pod |
 | `order-gateway` | `cargo run -p order-gateway` via `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 | `market-data` | `cargo run -p market-data` via `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
+| `private-market-data` | `cargo run -p private-market-data` via `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
 idempotent producer, topic retention/fallback) and the S3 API through
@@ -46,6 +47,7 @@ Other lifecycle commands:
 ./scripts/dev.sh pod        # pod via Cargo against running dependencies
 ./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
 ./scripts/dev.sh market-data # public market-data REST/WS service against local pod/Kafka
+./scripts/dev.sh private-data # private market-data WS service against local Kafka
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
@@ -113,6 +115,29 @@ The WebSocket is live-only: no snapshot push or `after` replay; subscriptions
 work even before the symbol book is loaded. REST book snapshot endpoints are
 loaded lazily per symbol. See [components/market-data.md](components/market-data.md).
 
+## Private market-data service
+
+Start the authenticated private reports WebSocket service:
+
+```sh
+./scripts/dev.sh private-data
+```
+
+Connect to `ws://127.0.0.1:8083/v1/ws/private` and authenticate with a dev token
+from `apps/private-market-data/dev.env` (for example `alice-token=acct-7` or
+`dev-token=dev`):
+
+```json
+{ "op": "auth", "token": "alice-token" }
+```
+
+The server replies `auth_ok`, then pushes live `private.reports` only for the
+resolved participant (no subscribe op, no replay). Submit orders through the
+gateway with the same participant in `x-participant-id` to see `ack`, `fill`,
+`done` and `cancel_ack` messages. Invalid tokens close `4401`; missing auth
+within 5s closes `4408`. See
+[components/private-market-data.md](components/private-market-data.md).
+
 ## What you can inspect
 
 - **Kafka topics:** `http://127.0.0.1:8080` (Kafka UI). Records are binary
@@ -170,7 +195,10 @@ Compose's `engine-pod` service and by `scripts/dev.sh pod`. Gateway defaults
 live in [`apps/order-gateway/dev.env`](../apps/order-gateway/dev.env) and are
 loaded by `scripts/dev.sh gateway`. Market-data defaults live in
 [`apps/market-data/dev.env`](../apps/market-data/dev.env) and are loaded by
-`scripts/dev.sh market-data`. Caller environment variables override them.
+`scripts/dev.sh market-data`. Private market-data defaults live in
+[`apps/private-market-data/dev.env`](../apps/private-market-data/dev.env) and
+are loaded by `scripts/dev.sh private-data`. Caller environment variables
+override them.
 
 Host-run pod defaults applied by `scripts/dev.sh`:
 
@@ -206,6 +234,19 @@ Host-run market-data defaults:
 | `MARKET_DATA_SLOW_QUEUE` | `256` |
 | `MARKET_DATA_MAX_SUBSCRIPTIONS` | `100` |
 | `MARKET_DATA_IDLE_TIMEOUT_SECONDS` | `60` |
+
+Host-run private market-data defaults:
+
+| Variable | Value |
+| --- | --- |
+| `PRIVATE_DATA_ADDR` | `127.0.0.1:8083` |
+| `PRIVATE_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` |
+| `PRIVATE_DATA_KAFKA_TOPIC` | `private.reports` |
+| `PRIVATE_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
+| `PRIVATE_DATA_DEV_TOKENS` | `dev-token=dev,alice-token=acct-7` |
+| `PRIVATE_DATA_AUTH_TIMEOUT_SECONDS` | `5` |
+| `PRIVATE_DATA_IDLE_TIMEOUT_SECONDS` | `60` |
+| `PRIVATE_DATA_SLOW_QUEUE` | `256` |
 
 Container-only overrides in Compose use service hostnames
 (`kafka:29092`, `http://s3:4566`), `0.0.0.0:50051`, and a named data volume.
@@ -272,8 +313,9 @@ run Kafka fallback.
 ```
 
 It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3,
-initializes topics/bucket, builds the debug `engine-pod`, `order-gateway` and
-`market-data` binaries, then runs sequential scenarios covering:
+initializes topics/bucket, builds the debug `engine-pod`, `order-gateway`,
+`market-data` and `private-market-data` binaries, then runs sequential scenarios
+covering:
 
 - gateway `GET /v1/health` and REST input validation/error mapping,
 - submit, crossing fill and cancel through REST → gRPC → WAL,
@@ -283,11 +325,14 @@ initializes topics/bucket, builds the debug `engine-pod`, `order-gateway` and
 - node-loss fallback from S3 checkpoint + Kafka WAL after removing local WAL data,
 - public market-data lazy REST snapshot via engine-pod gRPC +
   live-only WebSocket delta/trade streaming, including unloaded-symbol
-  subscriptions, ping/pong, errors and market-data restart.
+  subscriptions, ping/pong, errors and market-data restart,
+- private market-data dev-token auth (`4401`/`4408`), participant-isolated
+  live report streaming (`ack`/`fill`/`done`/`cancel_ack`) and post-auth errors.
 
-The E2E pod/gateway/market-data instances listen on alternate ports (`50061`/
-`50063`, `18081`, `18086`/`18087`) but still use the Compose Kafka/S3 host
-ports (`9092`/`4566`); stop the normal local dev stack first if it is running.
+The E2E instances listen on alternate ports (`50061`/`50063`/`50064`,
+`18081`, `18086`/`18087`, `18088`/`18089`) but still use the Compose Kafka/S3
+host ports (`9092`/`4566`); stop the normal local dev stack first if it is
+running.
 The script resets the isolated E2E volumes and `.dev/e2e` state and tears them
 down on exit. With images and build cache warm the scenarios run in roughly
 15–25 seconds; cold image pulls/builds take longer.

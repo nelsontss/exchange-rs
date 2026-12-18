@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::AppState;
-use super::messages::{BookSnapshotView, now_ts};
 use crate::hub::SnapshotError;
+use exchange_api::messages::{BookSnapshotView, now_ts};
 
 /// Query parameters for `GET /v1/book/{symbol}`.
 #[derive(Debug, Deserialize)]

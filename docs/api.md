@@ -399,7 +399,14 @@ Accepted submit:
   "type": "ack",
   "event_id": "evt-...",
   "request_id": "req-001",
-  "order": { "order_id": "12", "status": "open", "...": "..." },
+  "order": {
+    "order_id": "12",
+    "symbol": "BTC-USD",
+    "side": "buy",
+    "price": "100.50",
+    "quantity": "1.5000",
+    "time_in_force": "gtc"
+  },
   "ts": "2026-12-14T12:00:00.123456Z"
 }
 ```
@@ -426,8 +433,14 @@ Accepted cancel:
   "type": "cancel_ack",
   "event_id": "evt-...",
   "request_id": "req-002",
-  "order": { "order_id": "12", "status": "cancelled", "...": "..." },
-  "cancelled_quantity": "1.5",
+  "order": {
+    "order_id": "12",
+    "symbol": "BTC-USD",
+    "side": "buy",
+    "price": "100.50",
+    "quantity": "1.5000",
+    "time_in_force": "gtc"
+  },
   "ts": "2026-12-14T12:00:02.000000Z"
 }
 ```
@@ -471,6 +484,11 @@ Order finished:
 
 ### 6.2 Delivery and reconciliation
 
+- Authentication must complete within 5 seconds; invalid tokens close
+  `4401 unauthorized`, auth timeout closes `4408 auth_timeout`.
+- After authentication the connection is bound to one participant and receives
+  only that participant's reports. There is no subscribe/unsubscribe op; a
+  second `auth` frame is rejected as `invalid_request`.
 - The private stream is **live-only**: reports are not retained for a
   disconnected client.
 - On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`
@@ -479,6 +497,8 @@ Order finished:
   `fill_id`. Private report publication is best-effort (bounded retries, then
   dropped); persisted queryable report resources will back REST reconciliation
   in a future slice.
+- Slow consumers (`1013 slow_consumer`) and idle connections (60s without
+  client traffic) are closed; reconnect and resynchronize.
 - The stream carries `ack`, `reject` and `cancel_ack` for commands submitted
   over REST. A REST caller that already has the HTTP response may ignore `ack`
   and `cancel_ack`; they exist so a WebSocket-first client can observe the same

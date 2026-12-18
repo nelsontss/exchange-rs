@@ -7,6 +7,7 @@ cd "$ROOT"
 ENV_FILE="$ROOT/apps/engine-pod/dev.env"
 GATEWAY_ENV_FILE="$ROOT/apps/order-gateway/dev.env"
 MARKET_DATA_ENV_FILE="$ROOT/apps/market-data/dev.env"
+PRIVATE_DATA_ENV_FILE="$ROOT/apps/private-market-data/dev.env"
 
 usage() {
   cat <<'EOF'
@@ -18,6 +19,7 @@ Commands:
   pod         Run engine-pod via Cargo against local dependencies
   gateway     Run order-gateway via Cargo against the local pod
   market-data Run public market-data service via Cargo against local pod/Kafka
+  private-data Run private market-data service via Cargo against local Kafka
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
@@ -40,6 +42,12 @@ Host market-data defaults:
   MARKET_DATA_ENGINE_URL=http://127.0.0.1:50051
   MARKET_DATA_KAFKA_BROKERS=127.0.0.1:9092
   MARKET_DATA_KAFKA_TOPIC=market.events
+
+Host private-data defaults:
+  PRIVATE_DATA_ADDR=127.0.0.1:8083
+  PRIVATE_DATA_KAFKA_BROKERS=127.0.0.1:9092
+  PRIVATE_DATA_KAFKA_TOPIC=private.reports
+  PRIVATE_DATA_DEV_TOKENS=dev-token=dev,alice-token=acct-7
 EOF
 }
 
@@ -93,6 +101,15 @@ configure_market_data_env() {
   export MARKET_DATA_SYMBOLS="${MARKET_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 
+configure_private_data_env() {
+  load_env_defaults "$PRIVATE_DATA_ENV_FILE"
+  export PRIVATE_DATA_ADDR="${PRIVATE_DATA_ADDR:-127.0.0.1:8083}"
+  export PRIVATE_DATA_KAFKA_BROKERS="${PRIVATE_DATA_KAFKA_BROKERS:-127.0.0.1:9092}"
+  export PRIVATE_DATA_KAFKA_TOPIC="${PRIVATE_DATA_KAFKA_TOPIC:-private.reports}"
+  export PRIVATE_DATA_SYMBOLS="${PRIVATE_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
+  export PRIVATE_DATA_DEV_TOKENS="${PRIVATE_DATA_DEV_TOKENS:-dev-token=dev,alice-token=acct-7}"
+}
+
 deps_up() {
   require_docker
   docker compose up -d --wait kafka s3
@@ -142,6 +159,10 @@ case "$command" in
   market-data)
     configure_market_data_env
     exec cargo run -p market-data
+    ;;
+  private-data)
+    configure_private_data_env
+    exec cargo run -p private-market-data
     ;;
   topics)
     require_docker

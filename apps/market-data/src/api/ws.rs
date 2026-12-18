@@ -4,15 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use exchange_api::messages::{error_message, pong_message};
+use exchange_api::ws::{WsEvent, WsSession, enqueue};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::AppState;
-use super::messages::{error_message, pong_message};
-use crate::hub::{CHANNEL_BOOK, CHANNEL_TRADES, Hub, SlowSignal};
+use crate::hub::{CHANNEL_BOOK, CHANNEL_TRADES, Hub};
 
 /// `GET /v1/ws/market` upgrade handler.
 pub(crate) async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
@@ -23,62 +24,14 @@ pub(crate) async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppStat
 
 async fn handle_socket(socket: WebSocket, hub: Arc<Hub>) {
     let conn_id = hub.next_connection_id();
-    let (mut sink, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Arc<str>>(hub.slow_queue);
-    let slow = Arc::new(SlowSignal::new());
+    let (tx, rx) = mpsc::channel::<Arc<str>>(hub.slow_queue);
+    let cancel = CancellationToken::new();
+    let mut session = WsSession::new(socket, hub.idle_timeout, cancel.clone());
+    session.set_queue(rx);
     let mut subscriptions: HashMap<String, Subscription> = HashMap::new();
-    let mut deadline = tokio::time::Instant::now() + hub.idle_timeout;
 
-    loop {
-        if slow.is_slow() {
-            send_close(&mut sink, 1013, "slow_consumer").await;
-            break;
-        }
-        tokio::select! {
-            incoming = receiver.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        deadline = tokio::time::Instant::now() + hub.idle_timeout;
-                        handle_text(
-                            &hub,
-                            conn_id,
-                            text.as_str(),
-                            &mut subscriptions,
-                            &tx,
-                            &slow,
-                        );
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        deadline = tokio::time::Instant::now() + hub.idle_timeout;
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {
-                        deadline = tokio::time::Instant::now() + hub.idle_timeout;
-                    }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
-                }
-            }
-            outgoing = rx.recv() => {
-                let Some(text) = outgoing else {
-                    break;
-                };
-                if sink.send(Message::Text(text.as_ref().to_string().into())).await.is_err() {
-                    break;
-                }
-            }
-            _ = slow.wait_slow() => {
-                send_close(&mut sink, 1013, "slow_consumer").await;
-                break;
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                let _ = sink.send(Message::Close(None)).await;
-                break;
-            }
-        }
+    while let WsEvent::Text(text) = session.next_event().await {
+        handle_text(&hub, conn_id, &text, &mut subscriptions, &tx, &cancel);
     }
     hub.remove_connection(conn_id);
 }
@@ -89,14 +42,14 @@ fn handle_text(
     text: &str,
     subscriptions: &mut HashMap<String, Subscription>,
     sender: &mpsc::Sender<Arc<str>>,
-    slow: &Arc<SlowSignal>,
+    cancel: &CancellationToken,
 ) {
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
             enqueue(
                 sender,
-                slow,
+                cancel,
                 error_message(None, "invalid_request", &format!("invalid JSON: {error}")),
             );
             return;
@@ -106,7 +59,7 @@ fn handle_text(
     let Some(op) = value.get("op").and_then(Value::as_str) else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(id_value.as_ref(), "invalid_request", "missing op"),
         );
         return;
@@ -115,15 +68,15 @@ fn handle_text(
         "ping" => {
             enqueue(
                 sender,
-                slow,
+                cancel,
                 pong_message(id_value.as_ref().unwrap_or(&Value::Null)),
             );
         }
-        "subscribe" => handle_subscribe(hub, conn_id, &value, subscriptions, sender, slow),
-        "unsubscribe" => handle_unsubscribe(hub, conn_id, &value, subscriptions, sender, slow),
+        "subscribe" => handle_subscribe(hub, conn_id, &value, subscriptions, sender, cancel),
+        "unsubscribe" => handle_unsubscribe(hub, conn_id, &value, subscriptions, sender, cancel),
         other => enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -139,7 +92,7 @@ fn handle_subscribe(
     value: &Value,
     subscriptions: &mut HashMap<String, Subscription>,
     sender: &mpsc::Sender<Arc<str>>,
-    slow: &Arc<SlowSignal>,
+    cancel: &CancellationToken,
 ) {
     let id_value = value.get("id").cloned();
     let Some(id) = value
@@ -149,7 +102,7 @@ fn handle_subscribe(
     else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -161,7 +114,7 @@ fn handle_subscribe(
     let Some(symbol) = value.get("symbol").and_then(Value::as_str) else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -173,7 +126,7 @@ fn handle_subscribe(
     if !hub.has_symbol(symbol) {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "unknown_symbol",
@@ -185,7 +138,7 @@ fn handle_subscribe(
     let Some(channels_value) = value.get("channels").and_then(Value::as_array) else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -197,7 +150,7 @@ fn handle_subscribe(
     if channels_value.is_empty() {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -214,7 +167,7 @@ fn handle_subscribe(
             None => {
                 enqueue(
                     sender,
-                    slow,
+                    cancel,
                     error_message(
                         id_value.as_ref(),
                         "invalid_request",
@@ -226,7 +179,7 @@ fn handle_subscribe(
             Some(other) => {
                 enqueue(
                     sender,
-                    slow,
+                    cancel,
                     error_message(
                         id_value.as_ref(),
                         "invalid_request",
@@ -243,7 +196,7 @@ fn handle_subscribe(
             _ => {
                 enqueue(
                     sender,
-                    slow,
+                    cancel,
                     error_message(
                         id_value.as_ref(),
                         "invalid_request",
@@ -257,7 +210,7 @@ fn handle_subscribe(
     if !subscriptions.contains_key(id) && subscriptions.len() >= hub.max_subscriptions {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "too_many_subscriptions",
@@ -266,10 +219,17 @@ fn handle_subscribe(
         );
         return;
     }
-    if let Err(error) = hub.subscribe(conn_id, id, symbol, channels, sender.clone(), slow.clone()) {
+    if let Err(error) = hub.subscribe(
+        conn_id,
+        id,
+        symbol,
+        channels,
+        sender.clone(),
+        cancel.clone(),
+    ) {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(id_value.as_ref(), "unknown_symbol", &error),
         );
         return;
@@ -289,13 +249,13 @@ fn handle_unsubscribe(
     value: &Value,
     subscriptions: &mut HashMap<String, Subscription>,
     sender: &mpsc::Sender<Arc<str>>,
-    slow: &Arc<SlowSignal>,
+    cancel: &CancellationToken,
 ) {
     let id_value = value.get("id").cloned();
     let Some(id) = value.get("id").and_then(Value::as_str) else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -307,7 +267,7 @@ fn handle_unsubscribe(
     let Some(existing) = subscriptions.get(id).cloned() else {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -321,7 +281,7 @@ fn handle_unsubscribe(
     {
         enqueue(
             sender,
-            slow,
+            cancel,
             error_message(
                 id_value.as_ref(),
                 "invalid_request",
@@ -339,7 +299,7 @@ fn handle_unsubscribe(
                 _ => {
                     enqueue(
                         sender,
-                        slow,
+                        cancel,
                         error_message(
                             id_value.as_ref(),
                             "invalid_request",
@@ -373,27 +333,4 @@ fn handle_unsubscribe(
 struct Subscription {
     symbol: String,
     channels: u8,
-}
-
-fn enqueue(sender: &mpsc::Sender<Arc<str>>, slow: &SlowSignal, text: String) {
-    if slow.is_slow() {
-        return;
-    }
-    match sender.try_send(Arc::from(text)) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => slow.mark_slow(),
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
-    }
-}
-
-async fn send_close<S>(sink: &mut S, code: u16, reason: &'static str)
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    let _ = sink
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        })))
-        .await;
 }

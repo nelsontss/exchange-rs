@@ -422,6 +422,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "exchange-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "exchange-domain",
+ "exchange-proto",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "exchange-domain"
 version = "0.1.0"
 
@@ -1051,7 +1066,7 @@ name = "market-data"
 version = "0.1.0"
 dependencies = [
  "axum",
- "chrono",
+ "exchange-api",
  "exchange-domain",
  "exchange-proto",
  "futures-util",
@@ -1061,6 +1076,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tonic",
  "tracing",
  "tracing-subscriber",
@@ -1359,6 +1375,25 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "private-market-data"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "exchange-api",
+ "exchange-domain",
+ "exchange-proto",
+ "futures-util",
+ "prost",
+ "rdkafka",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

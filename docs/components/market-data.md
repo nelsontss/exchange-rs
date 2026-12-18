@@ -4,7 +4,7 @@ Status: public `market-data` service implemented in `apps/market-data`
 (lazy REST book snapshots via engine-pod gRPC + live-only public WebSocket
 event stream). Consumers such as archive, charts/analytics and replay/audit
 tools are design-only future apps. Private reports remain separate on
-`private.reports` and the order/private gateway.
+`private.reports` and are served by `private-market-data`.
 
 ## Boundaries and responsibility
 
@@ -129,9 +129,10 @@ Behavior and isolation:
 - No participant/request/order/fill ids ever appear in public messages.
 - Limits: max 100 subscriptions per connection, depth validated if supplied
   (1–100), 60s idle timeout, bounded outbound queue (`MARKET_DATA_SLOW_QUEUE`).
-- Hub fan-out uses `try_send` into each connection queue; on overflow the
-  connection's `SlowSignal` is marked, all its subscriptions drop, and the WS
-  handler sends Close `1013 slow_consumer`.
+- Hub fan-out uses `try_send` into each connection's bounded `mpsc` queue; on
+  overflow the connection's `tokio_util::sync::CancellationToken` is cancelled,
+  all its subscriptions drop, and the WS handler sends Close `1013 slow_consumer`.
+  A socket write blocked longer than 5s also closes `1013`.
 - Because WS is live-only, a REST snapshot at offset `N` and a later WS
   subscribe are not a gapless handoff; clients correlate offsets but must
   expect events between snapshot and subscribe to be absent. A future slice can

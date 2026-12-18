@@ -12,8 +12,9 @@ can evolve.
 flowchart LR
     subgraph CLIENT["Client edge"]
         C["Trading / market-data clients"]
-        OG["Order gateway<br/>stateless routing edge"]
-        MD["Market-data gateway<br/>public WS"]
+        OG["Order gateway<br/>stateless REST routing edge"]
+        MD["Public market-data service<br/>public WS"]
+        PMD["Private market-data service<br/>authenticated private WS"]
     end
 
     subgraph PODS["Engine pods — one writer per symbol"]
@@ -30,10 +31,13 @@ flowchart LR
 
     CP["Control plane<br/>placement · epochs · presence"]
 
-    C -->|"REST commands + private WS"| OG
+    C -->|"REST commands"| OG
+    C <-->|"private WS"| PMD
     OG -->|"gRPC SubmitOrder / CancelOrder"| A
     A -->|"sync order info / reject"| OG
     OG -->|"201 / typed error"| C
+    PR -->|"private reports"| PMD
+    PMD -->|"live-only reports"| C
     A -.->|"committed frames"| WP --> WC
     WC -.->|"node-loss fallback only"| A
     A -.->|"committed WAL records"| EP
@@ -66,7 +70,7 @@ projected views. No component reads another component's mutable state.
 | Client ↔ market-data gateway | public WebSocket | TLS | snapshots, deltas, trades; no order entry |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, Unix socket when co-located | commands + RPC response; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections/WAL fallback; `acks=all`, idempotent producer |
-| Kafka → order/private WS gateway | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for live delivery |
+| Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for authenticated live WS delivery |
 | Kafka → market-data/archive/replay | Kafka protocol, `market.events`, `engine.wal.commands` | TCP | public events, history, fallback |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 
@@ -115,10 +119,10 @@ Backpressure propagates differently on each plane:
   matching continues. The Event Projector is best-effort: actor-projected event
   batches flow through a bounded fire-and-forget channel, retry with backoff up
   to a bounded attempt limit, and drop on exhaustion.
-- **Client delivery (Kafka → edge):** private reports are consumed by the
-  order/private WS gateway, deduped and filtered to live connections; slow
-  public WebSocket consumers are disconnected (`1013`) and resubscribe for a
-  fresh snapshot.
+- **Client delivery (Kafka → edge):** private reports are consumed by
+  `private-market-data` and routed only to authenticated connections for the
+  report participant; slow public/private WebSocket consumers are disconnected
+  (`1013`).
 
 ## Ordering and consistency
 
@@ -165,7 +169,7 @@ are ignored by clients.
 | Pod down / WAL failure | gRPC `UNAVAILABLE`; client retries with same `request_id` | other pods continue; pod recovers from checkpoint + WAL/Kafka |
 | Kafka down/lag | matching/acks continue | retries; checkpoints/trimming pause; WAL grows; client streams lag |
 | Control plane unavailable | cached routing/config used | consumers unaffected |
-| Gateway crash | sessions reconnect; no authoritative state lost | private WS reconnects and reconciles via REST |
+| Gateway/private-market-data crash | sessions reconnect; no authoritative state lost | private WS reconnects/auth and reconciles via REST |
 | Stale symbol ownership | typed `StaleEpoch` (future fencing) | stale owner cannot produce after fence |
 
 Open items: epoch fencing on command and produce paths, the `Transport`

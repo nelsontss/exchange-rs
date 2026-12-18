@@ -32,7 +32,7 @@ belongs in the simulator, not the venue.
 ```mermaid
 flowchart LR
     accTitle: exchange-rs architecture
-    accDescr: Clients reach an order gateway that routes commands to engine pods. Each pod runs one actor per symbol with a segmented WAL, checkpoint objects in object storage, and async Kafka projectors. Kafka carries public market events, private participant reports, and WAL command frames for node-loss fallback. Market-data and order gateways consume Kafka.
+    accDescr: Clients reach an order gateway that routes commands to engine pods. Each pod runs one actor per symbol with a segmented WAL, checkpoint objects in object storage, and async Kafka projectors. Kafka carries public market events, private participant reports, and WAL command frames for node-loss fallback. Market-data, private market-data and order gateways consume Kafka.
 
     classDef client fill:#0f172a,stroke:#94a3b8,color:#e2e8f0
     classDef edge fill:#111827,stroke:#6b7280,color:#e5e7eb
@@ -49,8 +49,9 @@ flowchart LR
     end
 
     subgraph EDGE["Edge"]
-        OG["Order gateway<br/>auth · rate limit · validation<br/>symbol router · private WS"]
-        WS["Market data service<br/>WebSocket"]
+        OG["Order gateway<br/>REST auth · rate limit · validation<br/>symbol router"]
+        WS["Public market-data service<br/>WebSocket"]
+        PWS["Private market-data service<br/>auth · participant WS"]
     end
 
     subgraph CONTROL["Control plane"]
@@ -82,15 +83,19 @@ flowchart LR
         COLD[("Cold DB<br/>full history")]
     end
 
-    TRADE -->|"REST + private WS · TLS"| OG
-    BOTS -->|"REST + private WS · TLS"| OG
+    TRADE -->|"REST · TLS"| OG
+    BOTS -->|"REST · TLS"| OG
+    TRADE -->|"private WS · TLS"| PWS
+    BOTS -->|"private WS · TLS"| PWS
     OG -->|"gRPC commands<br/>HTTP/2 · mTLS · TCP or UDS"| PA
     OG --> PB
     OG --> PC
-    OG -->|"201 ack (REST)<br/>private WS reports"| TRADE
+    OG -->|"201 ack (REST)"| TRADE
     OG --> BOTS
 
-    PR -->|"private reports"| OG
+    PR -->|"private reports"| PWS
+    PWS -->|"private WS reports"| TRADE
+    PWS --> BOTS
 
     PA -->|"public protobuf events (async)"| EV
     PA -->|"private protobuf reports (async)"| PR
@@ -125,7 +130,7 @@ flowchart LR
     PRES -.->|"presence lookup"| PODS
 
     class TRADE,BOTS,MDC client
-    class OG,WS edge
+    class OG,WS,PWS edge
     class PA,PB,PC pod
     class EV,PR,WC bus
     class BOOK,CHART,ARCH,REPLAY consumer
@@ -137,20 +142,22 @@ flowchart LR
 
 | Component | Owns | Must not |
 | --- | --- | --- |
-| [Order gateway](components/order-gateway.md) | client REST/private WS, auth, rate limit, stateless validation, symbol/epoch routing, private report fan-out | read engines, hold authoritative order state |
+| [Order gateway](components/order-gateway.md) | client REST, auth, rate limit, stateless validation, symbol/epoch routing | read engines, hold authoritative order state |
 | [Engine pod](components/engine-pod.md) | per-symbol actor threads/mailboxes, engine + order registry, segmented WAL, checkpoints/Snapshotter, WAL/Event projectors | touch another symbol's state, block the actor on Kafka or network I/O |
 | [Control plane](components/control-plane.md) | symbol registry/config, symbol→pod assignment, epochs/leases, presence | be on the order path |
-| [Market data service and consumers](components/market-data.md) | public `market.events` consumer, lazy REST book snapshots, live public WS, charts/archive/replay | feed anything back into matching |
+| [Public market-data service and consumers](components/market-data.md) | public `market.events` consumer, lazy REST book snapshots, live public WS, charts/archive/replay | feed anything back into matching |
+| [Private market-data service](components/private-market-data.md) | authenticated private WS, `private.reports` consumer, participant routing, dev-token verifier seam | expose public data, accept order entry, hold authoritative order state |
 
 ## 5. Communication
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ order gateway | REST submit/cancel/queries + private WS reports | TLS | order entry REST; session pinned to one gateway |
-| Client ↔ market-data service | REST book snapshot + live-only public WebSocket | TLS | snapshot via GET `/v1/book/{symbol}`; deltas/trades live; no order entry |
+| Client ↔ order gateway | REST submit/cancel/queries | TLS | order entry REST; session pinned to one gateway |
+| Client ↔ public market-data service | REST book snapshot + live-only public WebSocket | TLS | snapshot via GET `/v1/book/{symbol}`; deltas/trades live; no order entry |
+| Client ↔ private market-data service | authenticated private WebSocket | TLS | live-only execution reports; token auth; no order entry |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, or Unix socket when co-located | commands only; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections and WAL fallback; acks=all, idempotent |
-| Kafka → order/private WS gateway | Kafka protocol, `private.reports` | TCP | private reports for live WS delivery; ACL-isolated |
+| Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | private reports for authenticated live WS delivery; ACL-isolated |
 | Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | public market data, charts, archive, replay |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 
@@ -235,9 +242,11 @@ overview:
   group-commit WAL segments, checkpoint v3 + async Snapshotter, WAL/Event
   projectors, `matching-engine-rs` 0.2 synchronous collection, `SymbolService`,
   fallback recovery, error taxonomy.
-- [Order gateway](components/order-gateway.md) — REST/private WS edge, auth,
-  validation/routing, response mapping, private-report consumer/routing,
-  reconciliation.
+- [Order gateway](components/order-gateway.md) — REST order edge, auth,
+  validation/routing, response mapping, future query/presence routing.
+- [Private market-data service](components/private-market-data.md) — authenticated
+  private WS, `private.reports` fan-out consumer, participant isolation,
+  dev-token seam, bounded per-participant broadcast buffers.
 - [Control plane](components/control-plane.md) — symbol registry/config,
   symbol→pod assignment, epochs/leases, presence.
 - [Market data service and consumers](components/market-data.md) — `market.events`
@@ -318,10 +327,11 @@ That is the explicit trade.
 - **Reports** (`ack`, `reject`, `fill`, `done`, `cancel_ack`) are projected by
   the symbol actor and published best-effort to Kafka `private.reports` (key =
   `participant:symbol`, ordered per participant/symbol, deterministic event
-  ids); the order/private WS gateway or report router consumes them for the
-  client's private WebSocket. Event/report publication is best-effort: batches
-  retry with bounded attempts then drop, so clients reconcile missed reports
-  through REST queries in [api.md](api.md) / future persisted report resources.
+  ids); the private market-data service consumes them and routes only to
+  connections authenticated for that participant. Event/report publication is
+  best-effort: batches retry with bounded attempts then drop, so clients
+  reconcile missed reports through REST queries in [api.md](api.md) / future
+  persisted report resources.
 - **Rejects** are logged in the local WAL before apply; engine-level rejections
   are projected as private `Reject` reports to `private.reports` and produce no
   public event.
@@ -337,8 +347,10 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
 
 | Failure | Policy |
 | --- | --- |
-| Client disconnect | private stream is live-only; reconnect and reconcile via REST |
-| Slow market-data consumer | bounded queue; disconnect with `1013`, client resubscribes for a snapshot |
+| Client disconnect | private stream is live-only; reconnect/auth and reconcile via REST |
+| Private WS auth failure | invalid token closes `4401`; missing auth within 5s closes `4408` |
+| Slow private WS consumer | broadcast receiver lag or blocked write; close `1013 slow_consumer` |
+| Slow market-data consumer | bounded queue/cancellation or blocked write; disconnect with `1013`, client resubscribes for a snapshot |
 | Kafka down or lagging | matching continues; WAL projector retries and pauses checkpoints/trimming (WAL grows); Event Projector retries bounded then drops projected events |
 | Event projection error (sequence/metadata) | logged via `tracing`; affected event batch dropped, matching/checkpoints continue |
 | Fatal WAL projector error (read/lag) | logged via `tracing`; projectors fail-stop checkpoints/trimming for that symbol, matching continues |

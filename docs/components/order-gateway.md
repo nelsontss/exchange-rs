@@ -1,10 +1,11 @@
 # Order gateway — architectural internals
 
 Status: basic REST scaffold implemented in `apps/order-gateway` (`POST
-/v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`). OAuth,
-control-plane symbol/placement cache, pod selection/epochs, private WS/report
-routing, query endpoints, idempotency and rate limits are future work. Client
-contract: [../api.md](../api.md). This document covers the gateway's runtime
+/v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`). Private WS
+is implemented separately in `private-market-data`. OAuth, control-plane
+symbol/placement cache, pod selection/epochs, presence-based report routing,
+query endpoints, idempotency and rate limits are future work. Client contract:
+[../api.md](../api.md). This document covers the gateway's runtime
 architecture, boundaries and event/report topology.
 
 ## Role and boundary
@@ -13,20 +14,20 @@ The order gateway is the stateless edge for trading:
 
 ```mermaid
 flowchart LR
-    C["Trading clients / bots"] -->|"REST + private WS (TLS)"| G["Order gateway replica(s)"]
+    C["Trading clients / bots"] -->|"REST (TLS)"| G["Order gateway replica(s)"]
+    C -->|"private WS (TLS)"| PWS["Private market-data service"]
 
     subgraph GATEWAY["Order gateway (stateless)"]
         AUTH["Auth / rate limit / validation"]
         ROUTE["symbol → pod/epoch router"]
-        WS["Private WS sessions"]
-        RPATH["private.reports consumer<br/>or report router"]
     end
 
     G --> AUTH --> ROUTE
     ROUTE -->|"gRPC commands"| P["Engine pods"]
     P -->|"order info / reject (RPC)"| ROUTE
     ROUTE -->|"201 / 4xx"| C
-    K[(private.reports)] --> RPATH --> WS -->|"fill/done/cancel_ack"| C
+    P -->|"private reports (async)"| K[(private.reports)]
+    K -->|"live-only reports"| PWS -->|"fill/done/cancel_ack"| C
     CP["Control plane<br/>symbols · placement · presence"] -.->|"watch/cache"| G
     CP -.->|"presence updates"| G
 ```
@@ -43,7 +44,7 @@ sequenceDiagram
     participant G as Gateway
     participant P as Engine pod
     participant K as private.reports
-    participant W as Private WS
+    participant W as Private market-data service
 
     C->>G: POST /v1/orders (REST, Bearer token)
     G->>G: authn/scope, parse/validate, decimal→ticks/lots, rate limit
@@ -56,8 +57,7 @@ sequenceDiagram
         G-->>C: 201 weak order info | 422/409/503
     end
     P-)K: private reports asynchronously (fill/done/reject)
-    K--)G: consume/filter/dedupe
-    G--)W: push report JSON
+    K--)W: consume/filter by participant
     W--)C: fill/done/cancel_ack (live-only)
 ```
 
@@ -113,9 +113,10 @@ Reports are a Kafka projection, not an RPC return stream:
   Projector publishes `private.reports` best-effort, keyed by
   `participant:symbol`, with deterministic `event_id`/`fill_id` and ordering
   per participant/symbol (bounded retries then drop on exhaustion).
-- Consumer: private WS gateway/report router consumes `private.reports`, adds
-  target participant-only information, dedupes, and pushes live `api.md` JSON
-  over the authenticated WS.
+- Consumer: `private-market-data` consumes `private.reports`, authenticates a
+  participant token and pushes live `api.md` JSON over `/v1/ws/private` only to
+  that participant's connections. (A presence-based report router could later
+  replace the fan-out consumer.)
 - **Multi-replica routing problem:** a consumer group assigns each partition to
   one gateway replica, while the participant may be connected to a different
   replica. Two acceptable architectures:
@@ -164,8 +165,9 @@ then `order_id`.
   with temporary symbol config, dev participant seam, pod outcome/error
   mapping, lazy gRPC channel.
 - Not yet implemented: OAuth token format/provider, control-plane symbol/place
-  watch, pod/symbol routing, REST query endpoints, private WS/report-router
-  consumption, request-id idempotency storage, rate limits, epoch fencing.
-- Private WS may be a separate app consuming `private.reports`; the routing
-  architecture above is independent of whether it shares the REST gateway
-  process.
+  watch, pod/symbol routing, REST query endpoints, request-id idempotency
+  storage, rate limits, epoch fencing. Private WS is implemented as the
+  separate `private-market-data` app; presence-based report routing is future.
+- Private WS is implemented in `private-market-data` consuming
+  `private.reports`; a future report-router/presence architecture can replace
+  its per-replica fan-out.
