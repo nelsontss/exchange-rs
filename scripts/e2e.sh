@@ -15,7 +15,7 @@ Usage: ./scripts/e2e.sh
 Runs the full-stack E2E scenario against real engine-pod + order-gateway
 binaries and Docker Compose Kafka/S3 services. Uses an isolated Compose
 project and resets the E2E data directory on each run. Requires ports
-9092, 4566 and the test pod/gateway ports to be free.
+9092, 4566, 55432 and the test app ports to be free.
 EOF
 }
 
@@ -54,13 +54,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Starting Kafka and S3 for E2E..."
-compose up -d --wait kafka s3
+echo "Starting Kafka, S3 and Postgres for E2E..."
+compose up -d --wait kafka s3 postgres
 compose run --rm --no-deps kafka-init
 compose run --rm --no-deps s3-init
 
-echo "Building engine-pod, order-gateway, market-data and private-market-data..."
-cargo build --locked -p engine-pod -p order-gateway -p market-data -p private-market-data
+echo "Building engine-pod, order-gateway, market-data, private-market-data and identity..."
+cargo build --locked -p engine-pod -p order-gateway -p market-data -p private-market-data -p identity
 
 export E2E_BIN_DIR="$ROOT/target/debug"
 export E2E_WORK_DIR="$WORK_DIR"
@@ -68,6 +68,7 @@ export E2E_KAFKA_BROKERS="${E2E_KAFKA_BROKERS:-127.0.0.1:9092}"
 export E2E_S3_ENDPOINT="${E2E_S3_ENDPOINT:-http://127.0.0.1:4566}"
 export E2E_POD_ADDR="${E2E_POD_ADDR:-127.0.0.1:50061}"
 export E2E_GATEWAY_ADDR="${E2E_GATEWAY_ADDR:-127.0.0.1:18081}"
+export E2E_DATABASE_URL="${E2E_DATABASE_URL:-postgres://exchange:exchange@127.0.0.1:55432/identity}"
 
 echo "Running E2E tests..."
 cargo test -p e2e-tests --tests -- --ignored --test-threads=1 --nocapture

@@ -13,7 +13,9 @@ venue.
 The system is a set of independent deployable processes (apps) sharing domain
 vocabulary and a wire contract (crates):
 
-- **Order gateway** — client REST, auth, validation, routing.
+- **Identity provider** — user registry, password login, JWT/JWKS issuance,
+  refresh tokens and logout backed by PostgreSQL.
+- **Order gateway** — client REST, JWT auth/scope checks, validation, routing.
 - **Engine pods** — symbols sharded across pods; one actor, engine, WAL and
   checkpoint per symbol. One writer per symbol.
 - **Public market-data service / book builders** — consume `market.events`,
@@ -37,8 +39,8 @@ Read these before designing or changing behaviour:
   error codes, ordering and idempotency rules.
 - [`docs/components/`](docs/components/) — extracted component internals:
   engine pod, order gateway, control plane, market data and communication.
-- [`docs/local-dev.md`](docs/local-dev.md) — local Kafka/S3 dev stack,
-  gRPC reflection and dev client.
+- [`docs/local-dev.md`](docs/local-dev.md) — local Kafka/S3/PostgreSQL dev
+  stack, identity/gateway flow, gRPC reflection and dev client.
 - [`README.md`](README.md) — short overview and repository layout.
 
 If code and docs disagree, flag it and resolve the discrepancy rather than
@@ -52,18 +54,21 @@ crates/               reusable library crates
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
   exchange-api/       client JSON message builders + shared WebSocket session helpers
+  exchange-auth/      JWT claims/scopes + JWKS offline verifier
 apps/                 deployable binaries (one process per app)
   engine-pod/         symbol actors with WAL around the matching engine + gRPC services
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
+  identity/           PostgreSQL users, Argon2id login, JWT/JWKS, refresh/logout
   market-data/        public-only market.events consumer + REST snapshot + live WS
   private-market-data/ private.reports consumer + authenticated private WS
 tests/
-  e2e/                ignored full-stack E2E crate (gateway + pod + market-data + private-market-data + Kafka + S3)
+  e2e/                ignored full-stack E2E crate (identity + gateway + pod + market-data + private-market-data + Kafka + S3 + Postgres)
 docs/                 system design and client API
 ```
 
 Current state: `exchange-domain`, `exchange-proto`, `exchange-api`,
-`engine-pod`, `order-gateway`, `market-data` and `private-market-data` exist.
+`exchange-auth`, `engine-pod`, `order-gateway`, `identity`, `market-data` and
+`private-market-data` exist.
 `engine-pod` has a transport-free `Pod` that routes each symbol to its own
 actor thread and bounded mailbox; each actor exclusively owns a `MatchingSymbolEngine`
 (the `SymbolEngine` impl: matching engine + order registry) and a segmented per-symbol WAL. Each command is
@@ -106,8 +111,16 @@ business commands only. The gRPC
 non-blocking mailbox `try_send`, and returns `Overloaded` when a symbol's
 mailbox is full. `order-gateway` is a basic REST scaffold (`POST /v1/orders`,
 `POST /v1/orders/{order_id}/cancel` with `symbol` in the body, `GET
-/v1/health`) targeting one pod URL, with temporary dev participant/header and
-symbol tick/lot config, decimal-string conversion and pod error mapping.
+/v1/health`) targeting one pod URL. Trading endpoints require `Authorization:
+Bearer <jwt>` and `trade` scope verified offline via `exchange-auth`; participant
+comes from the JWT `sub`. Symbol tick/lot config remains temporary and pod
+error mapping/decimal conversion are implemented. `identity` registers users
+(username + Argon2id password hash in PostgreSQL), logs in, issues 15-minute
+Ed25519 JWT access tokens with `iss`/`sub`/`aud`/`scope`/`exp`/`iat`/`jti` and
+serves JWKS. Refresh tokens are opaque, stored hashed, rotated in a token
+family, reuse-revoked, and revoked on logout; `/v1/auth/me` verifies Bearer
+tokens. Signing keys persist in `IDENTITY_DATA_DIR` for dev or come from
+`IDENTITY_SIGNING_KEY`; non-dev must inject secrets.
 `market-data` is a public-only read service consuming best-effort
 `market.events`: it lazily seeds `orderbook-l2` books via engine-pod
 `MarketDataService.GetBookSnapshot` (authoritative `SymbolEngine` book + WAL
@@ -117,17 +130,20 @@ WebSocket events on `/v1/ws/market` (unloaded symbols work; dropped events
 surface as offset gaps and re-seed on snapshot; no snapshot push/`after`
 replay; slow consumers close `1013`).
 `private-market-data` consumes `private.reports` at current end offsets and
-serves authenticated `/v1/ws/private` with a `TokenVerifier` seam for a
-temporary `PRIVATE_DATA_DEV_TOKENS` map (`auth_ok` after 4401/4408 failure
-handling, participant-only routing via per-participant bounded broadcast channels,
-slow-consumer close `1013`,
-live-only reports). Idempotency table, OAuth/JWT token verification, pod
-selection, presence-based report routing, persisted report REST resources and
-epoch fencing are still future work. Public/private JSON message formatting
-and shared WebSocket transport (`WsSession`, cancellation/queue/broadcast
-outbound, write/idle timeouts) live in `exchange-api`; decimal/symbol specs
-live in `exchange-domain::money`. New apps
-and crates should be added only when their first slice is actually being built.
+serves authenticated `/v1/ws/private`: the `auth` frame carries a JWT verified
+offline via `exchange-auth` against cached identity JWKS (`read` scope
+required; JWT expiry checked at handshake only), resolving participant from
+`sub`; `auth_ok` after 4401/4408 failure handling, participant-only routing via
+per-participant bounded broadcast channels, slow-consumer close `1013`, and
+live-only reports. Public `market-data` stays unauthenticated. Password
+reset/email, key rotation, MFA/OIDC, idempotency table, pod selection,
+presence-based report routing, persisted report REST resources and epoch
+fencing are still future work. Public/private JSON message formatting and
+shared WebSocket transport (`WsSession`, cancellation/queue/broadcast outbound,
+write/idle timeouts) live in `exchange-api`; JWT claims/scopes/JWKS
+verification live in `exchange-auth`; decimal/symbol specs live in
+`exchange-domain::money`. New apps and crates should be added only when their
+first slice is actually being built.
 
 ## Conventions
 
@@ -144,6 +160,10 @@ and crates should be added only when their first slice is actually being built.
 - No `unsafe` (workspace lint forbids it).
 - Prices and quantities crossing the client API are decimal strings, converted
   to integer ticks/lots internally. Never use floating point for money.
+- Never log passwords, refresh tokens, signing keys or Authorization headers;
+  store passwords only as Argon2id PHC hashes and refresh tokens only as hashes.
+- JWT verification in gateways/services uses `exchange-auth` with cached JWKS;
+  identity is not on the order ack path.
 
 ## Commands
 
@@ -152,10 +172,12 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p engine-pod
-./scripts/dev.sh up          # local Kafka + S3 + Kafka UI + pod (Docker required)
+./scripts/dev.sh up          # local Kafka + S3 + PostgreSQL + Kafka UI + pod (Docker required)
+./scripts/dev.sh identity    # local identity provider (PostgreSQL + JWT/JWKS)
 ./scripts/dev.sh gateway     # local order-gateway REST scaffold
 ./scripts/dev.sh market-data # local public market-data REST/WS service
-./scripts/e2e.sh             # full-stack ignored E2E (Docker Kafka/S3 + real binaries)
+./scripts/dev.sh private-data # local private reports WS service
+./scripts/e2e.sh             # full-stack ignored E2E (Docker Kafka/S3/PostgreSQL + real binaries)
 ```
 
 Local dev details are in [`docs/local-dev.md`](docs/local-dev.md). gRPC

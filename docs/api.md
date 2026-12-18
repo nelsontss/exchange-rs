@@ -29,14 +29,96 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
 
 ## 2. Authentication and limits
 
-- REST sends `Authorization: Bearer <token>`. The token resolves to a
-  `participant`; tokens carry `read` and/or `trade` scope.
-- The private WebSocket authenticates with an `auth` frame within 5 seconds of
-  connecting (Section 6). The public market-data WebSocket is unauthenticated.
+- REST sends `Authorization: Bearer <jwt-access-token>`. The token resolves to
+  a `participant` through its `sub` claim; tokens carry `read` and/or `trade`
+  scopes. Missing/invalid/expired tokens return `401 unauthorized`; missing
+  required scope returns `403 forbidden`.
+- The private WebSocket authenticates with an `auth` frame carrying the JWT
+  within 5 seconds of connecting (Section 6) and requires `read` scope. JWT
+  expiry is checked at the handshake; an authenticated socket remains live
+  until disconnect/idle/slow close.
+- The public market-data REST and WebSocket are unauthenticated in v1.
 - Rate limits are per participant and per connection. REST returns `429` with
   `Retry-After`. WebSocket returns an error and may close with `4429`.
 - Maximum subscriptions per market-data connection: 100 symbols. Maximum
   `depth`: 100. Idle connections are closed after 60 seconds without a ping.
+
+### 2.1 Identity endpoints
+
+Identity issues short-lived JWT access tokens (default 15 minutes) signed with
+Ed25519 (`EdDSA`), plus opaque rotating refresh tokens. It is a separate
+service/endpoint from the order gateway; it is not required on every order
+request because gateways verify JWTs offline using cached JWKS keys.
+
+- `POST /v1/auth/register`
+
+  ```json
+  { "username": "alice", "password": "password-123" }
+  ```
+
+  Returns `201`:
+
+  ```json
+  { "participant_id": "acct_...", "username": "alice" }
+  ```
+
+  Usernames are 3–32 chars `[A-Za-z0-9_.-]`, normalized lowercase for
+  uniqueness. Passwords are 8–128 bytes and stored only as Argon2id hashes.
+  Duplicate username returns `409 username_taken`.
+
+- `POST /v1/auth/login`
+
+  ```json
+  { "username": "alice", "password": "password-123" }
+  ```
+
+  Returns `200`:
+
+  ```json
+  {
+    "participant_id": "acct_...",
+    "access_token": "<jwt>",
+    "token_type": "Bearer",
+    "expires_in": 900,
+    "refresh_token": "<opaque>"
+  }
+  ```
+
+  Bad credentials return `401 invalid_credentials`. Refresh tokens are stored
+  only as hashes and are rotated on every refresh.
+
+- `POST /v1/auth/refresh`
+
+  ```json
+  { "refresh_token": "<opaque>" }
+  ```
+
+  Returns the same token response shape with a new access JWT and refresh
+  token. The old refresh token is invalidated; replaying an already-rotated
+  token returns `401 unauthorized` and revokes the whole refresh-token family.
+
+- `POST /v1/auth/logout`
+
+  ```json
+  { "refresh_token": "<opaque>" }
+  ```
+
+  Returns `204` and revokes that refresh-token family. Access JWTs remain
+  statelessly valid until `exp`.
+
+- `GET /v1/auth/me` (Bearer JWT) returns:
+
+  ```json
+  {
+    "participant_id": "acct_...",
+    "username": "alice",
+    "scopes": ["read", "trade"]
+  }
+  ```
+
+- `GET /.well-known/jwks.json` returns the public Ed25519 JWKS (`kty=OKP`,
+  `crv=Ed25519`, `alg=EdDSA`, `use=sig`, `kid`, `x`). Access JWTs carry `iss`,
+  `sub` (participant ID), `aud` (`exchange`), `scope`, `exp`, `iat`, `jti`.
 
 ## 3. Errors
 
@@ -58,10 +140,12 @@ on `order_not_active`.
 | HTTP | `code` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_request` | malformed JSON, missing or invalid field |
-| 401 | `unauthorized` | missing or invalid token |
+| 401 | `unauthorized` | missing/invalid/expired token or invalid refresh token |
+| 401 | `invalid_credentials` | wrong username or password |
 | 403 | `forbidden` | token lacks the required scope |
 | 404 | `order_not_found` | no order with that id for this participant |
 | 404 | `unknown_symbol` | symbol does not exist (path endpoints) |
+| 409 | `username_taken` | registration username already exists |
 | 409 | `request_id_conflict` | same `request_id` reused with a different payload |
 | 409 | `order_not_active` | cancel target is already filled or cancelled |
 | 422 | `unknown_symbol` | submit for a symbol that does not exist |
@@ -76,7 +160,7 @@ on `order_not_active`.
 | 429 | `rate_limited` | slow down; see `Retry-After` |
 | 500 | `internal_error` | unexpected gateway failure |
 | 503 | `overloaded` | this symbol's mailbox is full; retry |
-| 503 | `service_unavailable` | engine pod unavailable; retry with the same `request_id` |
+| 503 | `service_unavailable` | engine pod, identity service, or JWT key verification unavailable; retry |
 | 503 | `stale_epoch` | symbol moved to another pod; retry |
 | 504 | `timeout` | outcome unknown; retry with the same `request_id` |
 
@@ -384,7 +468,9 @@ The server replies:
 { "type": "auth_ok", "participant": "acct-7", "ts": "2026-12-14T12:00:00.000000Z" }
 ```
 
-or closes with `4401` (`unauthorized`) or `4408` (auth timeout).
+or closes with `4401` (`unauthorized`, which also covers missing `read` scope),
+`4408` (auth timeout), or `1013` (`auth_unavailable` if JWKS keys cannot be
+loaded).
 
 ### 6.1 Server messages
 
@@ -484,11 +570,16 @@ Order finished:
 
 ### 6.2 Delivery and reconciliation
 
-- Authentication must complete within 5 seconds; invalid tokens close
-  `4401 unauthorized`, auth timeout closes `4408 auth_timeout`.
-- After authentication the connection is bound to one participant and receives
-  only that participant's reports. There is no subscribe/unsubscribe op; a
-  second `auth` frame is rejected as `invalid_request`.
+- Authentication must complete within 5 seconds; invalid/expired tokens or a
+  token without `read` scope close `4401 unauthorized`, auth timeout closes
+  `4408 auth_timeout`, and key-backend unavailability with no cached JWKS
+  closes `1013 auth_unavailable`.
+- JWT expiry is validated at the handshake only; an authenticated socket stays
+  live until disconnect/idle/slow close. Reconnect and authenticate again after
+  expiry.
+- After authentication the connection is bound to one participant (`sub`) and
+  receives only that participant's reports. There is no subscribe/unsubscribe
+  op; a second `auth` frame is rejected as `invalid_request`.
 - The private stream is **live-only**: reports are not retained for a
   disconnected client.
 - On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`

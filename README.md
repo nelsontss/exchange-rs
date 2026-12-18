@@ -10,16 +10,18 @@ segmented WAL, object-store checkpoints and optional Kafka WAL shipping /
 node-loss fallback plus public `market.events` and private `private.reports`
 projection per symbol. `order-gateway` exposes a basic REST scaffold
 (`POST /v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`)
-against one pod. `market-data` is the public-only service: it consumes
-`market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
+against one pod and requires a Bearer JWT with `trade` scope. `identity` owns
+registration, password login, Ed25519 JWT issuance/JWKS, refresh rotation and
+logout backed by PostgreSQL. `market-data` is the public-only service: it
+consumes `market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
 snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
-`/v1/ws/market`. `private-market-data` consumes `private.reports` and serves
-live-only participant-scoped execution reports on `/v1/ws/private` using a
-temporary dev-token verifier. OAuth/pod selection, persisted report queries and
-the other apps are still future work.
+`/v1/ws/market` without authentication. `private-market-data` consumes
+`private.reports` and serves live-only participant-scoped execution reports on
+`/v1/ws/private` authenticated by those JWTs. Pod selection, persisted report
+queries and the other apps are still future work.
 
-For local development with Kafka, S3-compatible checkpoints and Kafka UI, see
-[docs/local-dev.md](docs/local-dev.md):
+For local development with Kafka, S3-compatible checkpoints, PostgreSQL and
+Kafka UI, see [docs/local-dev.md](docs/local-dev.md):
 
 ```sh
 ./scripts/dev.sh up
@@ -36,25 +38,28 @@ crates/
   exchange-domain/   pure domain types, money/symbol specs
   exchange-proto/    protobuf / gRPC wire contract
   exchange-api/      shared JSON message encoding + WebSocket session helpers
+  exchange-auth/     JWT claims/scopes + JWKS offline verifier
 apps/
   engine-pod/        hosts symbol engines around the matching engine
                      (implementation reference: apps/engine-pod/README.md)
   order-gateway/     REST order-entry edge over engine-pod gRPC
                      (implementation reference: apps/order-gateway/README.md)
+  identity/          user registry, password login, JWT/JWKS, refresh/logout
+                     (implementation reference: apps/identity/README.md)
   market-data/       public Kafka consumer, lazy REST book snapshots + live WS
                      (implementation reference: apps/market-data/README.md)
   private-market-data/ private.reports consumer + authenticated private WS
                      (implementation reference: apps/private-market-data/README.md)
 docs/                system design, component internals, client API, local dev
-compose.yaml         local Kafka + S3 + Kafka UI + optional app containers
+compose.yaml         local Kafka + S3 + PostgreSQL + Kafka UI + optional app containers
 scripts/dev.sh       local dev lifecycle helper
 scripts/e2e.sh       isolated full-stack E2E runner
 tests/e2e/           ignored E2E scenarios (manual/release workflow)
 ```
 
-Implemented apps: `engine-pod`, `order-gateway`, `market-data` and
-`private-market-data`; the control plane and remaining consumers will be added
-as their slices start.
+Implemented apps: `engine-pod`, `order-gateway`, `identity`, `market-data`
+and `private-market-data`; the control plane and remaining consumers will be
+added as their slices start.
 
 ```sh
 cargo test --workspace

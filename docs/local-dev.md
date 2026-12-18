@@ -1,8 +1,9 @@
 # Local development
 
-Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store and
-Kafka UI, plus the order-gateway REST scaffold, public market-data service and
-private market-data WebSocket service.
+Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store,
+PostgreSQL and Kafka UI, plus the identity provider, order-gateway REST
+scaffold, public market-data service and private market-data WebSocket
+service.
 
 ## Prerequisites
 
@@ -19,7 +20,9 @@ private market-data WebSocket service.
 | `kafka-init` | `apache/kafka:3.9.0` | — | one-shot topic creation with `cleanup.policy=delete` |
 | `s3` | `localstack/localstack:4.4` | `http://127.0.0.1:4566` | S3-compatible checkpoint objects |
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
+| `postgres` | `postgres:17-alpine` | `127.0.0.1:55432` | identity users + refresh tokens |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
+| `identity` | `apps/identity/Dockerfile` (profile `app`) or `dev.sh identity` | `127.0.0.1:8084` | register/login, JWT/JWKS, refresh/logout |
 | `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
 | `order-gateway` | `apps/order-gateway/Dockerfile` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 | `market-data` | `apps/market-data/Dockerfile` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
@@ -43,31 +46,67 @@ In another terminal, interact with the pod over gRPC; see
 Other lifecycle commands:
 
 ```sh
-./scripts/dev.sh deps-up    # Kafka, S3, Kafka UI, topics/bucket only
+./scripts/dev.sh deps-up    # Kafka, S3, PostgreSQL, Kafka UI, topics/bucket only
 ./scripts/dev.sh pod        # pod via Cargo against running dependencies
+./scripts/dev.sh identity    # identity provider via Cargo against local PostgreSQL
 ./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
 ./scripts/dev.sh market-data # public market-data REST/WS service against local pod/Kafka
-./scripts/dev.sh private-data # private market-data WS service against local Kafka
+./scripts/dev.sh private-data # private market-data WS service against local Kafka + identity JWKS
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
-./scripts/dev.sh reset      # stop containers and wipe .dev + Kafka/S3 volumes
+./scripts/dev.sh reset      # stop containers and wipe .dev + Kafka/S3/PostgreSQL volumes
 ```
+
+## Identity provider
+
+Start PostgreSQL with `./scripts/dev.sh deps-up`, then run identity in another
+terminal:
+
+```sh
+./scripts/dev.sh identity
+```
+
+Register a user and login for a JWT access token:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8084/v1/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"password-123"}'
+
+TOKEN=$(curl -sS -X POST http://127.0.0.1:8084/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"password-123"}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+```
+
+Inspect identity endpoints:
+
+```sh
+curl -sS http://127.0.0.1:8084/.well-known/jwks.json
+curl -sS http://127.0.0.1:8084/v1/auth/me -H "authorization: Bearer $TOKEN"
+```
+
+Access tokens last 15 minutes; login also returns a rotating refresh token for
+`POST /v1/auth/refresh`, and `POST /v1/auth/logout` revokes its session family.
+See [components/identity.md](components/identity.md) and
+[`apps/identity/README.md`](../apps/identity/README.md).
 
 ## REST order gateway
 
-In another terminal, run the gateway against the local pod:
+In another terminal, run the gateway against the local pod; trading endpoints
+require the identity JWT:
 
 ```sh
 ./scripts/dev.sh gateway
 ```
 
-Then submit/cancel with `curl`:
+Then submit/cancel with `curl` using `Authorization: Bearer $TOKEN`:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8081/v1/orders \
   -H 'content-type: application/json' \
-  -H 'x-participant-id: acct-1' \
+  -H "authorization: Bearer $TOKEN" \
   -d '{
     "request_id": "req-001",
     "symbol": "BTC-USD",
@@ -78,14 +117,16 @@ curl -sS -X POST http://127.0.0.1:8081/v1/orders \
 
 curl -sS -X POST http://127.0.0.1:8081/v1/orders/1/cancel \
   -H 'content-type: application/json' \
-  -H 'x-participant-id: acct-1' \
+  -H "authorization: Bearer $TOKEN" \
   -d '{"request_id":"req-002","symbol":"BTC-USD"}'
 
 curl -sS http://127.0.0.1:8081/v1/health
 ```
 
-For now there is no OAuth: `x-participant-id` selects the participant, falling
-back to `ORDER_GATEWAY_DEV_PARTICIPANT=dev`. Symbol tick/lot metadata is
+The gateway verifies JWTs offline against identity JWKS; missing/invalid tokens
+return `401 unauthorized`, a token without `trade` scope returns `403 forbidden`,
+and meeting the participant in `sub` automatically resolves the participant
+(the old `x-participant-id` header is ignored). Symbol tick/lot metadata is
 temporary config in `apps/order-gateway/dev.env`; pod selection is a single
 `ORDER_GATEWAY_POD_URL`. Cancel requests include `symbol` because order ids are
 assigned per symbol. Successful submit/cancel responses contain order terms and
@@ -123,23 +164,26 @@ Start the authenticated private reports WebSocket service:
 ./scripts/dev.sh private-data
 ```
 
-Connect to `ws://127.0.0.1:8083/v1/ws/private` and authenticate with a dev token
-from `apps/private-market-data/dev.env` (for example `alice-token=acct-7` or
-`dev-token=dev`):
+Connect to `ws://127.0.0.1:8083/v1/ws/private` and authenticate with the JWT
+login access token:
 
 ```json
-{ "op": "auth", "token": "alice-token" }
+{ "op": "auth", "token": "<jwt>" }
 ```
 
-The server replies `auth_ok`, then pushes live `private.reports` only for the
-resolved participant (no subscribe op, no replay). Submit orders through the
-gateway with the same participant in `x-participant-id` to see `ack`, `fill`,
-`done` and `cancel_ack` messages. Invalid tokens close `4401`; missing auth
-within 5s closes `4408`. See
+The server verifies the JWT offline via cached identity JWKS and replies
+`auth_ok`, then pushes live `private.reports` only for the participant in `sub`
+(no subscribe op, no replay). Submit orders through the gateway with the same
+`Authorization: Bearer $TOKEN` to see `ack`, `fill`, `done` and `cancel_ack`
+messages. Invalid/expired/missing-scope tokens close `4401`; missing auth within
+5s closes `4408`; unavailable JWKS with no cached keys closes `1013
+auth_unavailable`. See
 [components/private-market-data.md](components/private-market-data.md).
 
 ## What you can inspect
 
+- **Identity database:** `postgres://exchange:exchange@127.0.0.1:55432/identity`
+  (users and hashed refresh-token sessions).
 - **Kafka topics:** `http://127.0.0.1:8080` (Kafka UI). Records are binary
   protobuf/WAL frames, so keys and offsets are visible but payloads are raw
   bytes.
@@ -197,8 +241,9 @@ loaded by `scripts/dev.sh gateway`. Market-data defaults live in
 [`apps/market-data/dev.env`](../apps/market-data/dev.env) and are loaded by
 `scripts/dev.sh market-data`. Private market-data defaults live in
 [`apps/private-market-data/dev.env`](../apps/private-market-data/dev.env) and
-are loaded by `scripts/dev.sh private-data`. Caller environment variables
-override them.
+are loaded by `scripts/dev.sh private-data`. Identity defaults live in
+[`apps/identity/dev.env`](../apps/identity/dev.env) and are loaded by
+`scripts/dev.sh identity`. Caller environment variables override them.
 
 Host-run pod defaults applied by `scripts/dev.sh`:
 
@@ -218,9 +263,25 @@ Host-run gateway defaults:
 | --- | --- |
 | `ORDER_GATEWAY_ADDR` | `127.0.0.1:8081` |
 | `ORDER_GATEWAY_POD_URL` | `http://127.0.0.1:50051` |
-| `ORDER_GATEWAY_DEV_PARTICIPANT` | `dev` |
+| `ORDER_GATEWAY_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` |
+| `ORDER_GATEWAY_JWT_ISSUER` | `http://127.0.0.1:8084` |
+| `ORDER_GATEWAY_JWT_AUDIENCE` | `exchange` |
+| `ORDER_GATEWAY_JWT_LEEWAY_SECONDS` | `30` |
 | `ORDER_GATEWAY_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
 | `ORDER_GATEWAY_REQUEST_TIMEOUT_MS` | `5000` |
+
+Host-run identity defaults:
+
+| Variable | Value |
+| --- | --- |
+| `IDENTITY_ADDR` | `127.0.0.1:8084` |
+| `IDENTITY_DATABASE_URL` | `postgres://exchange:exchange@127.0.0.1:55432/identity` |
+| `IDENTITY_ISSUER` | `http://127.0.0.1:8084` |
+| `IDENTITY_AUDIENCE` | `exchange` |
+| `IDENTITY_ACCESS_TTL_SECONDS` | `900` |
+| `IDENTITY_REFRESH_TTL_SECONDS` | `2592000` |
+| `IDENTITY_LEEWAY_SECONDS` | `30` |
+| `IDENTITY_DATA_DIR` | `.dev/identity` |
 
 Host-run market-data defaults:
 
@@ -243,39 +304,47 @@ Host-run private market-data defaults:
 | `PRIVATE_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` |
 | `PRIVATE_DATA_KAFKA_TOPIC` | `private.reports` |
 | `PRIVATE_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
-| `PRIVATE_DATA_DEV_TOKENS` | `dev-token=dev,alice-token=acct-7` |
+| `PRIVATE_DATA_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` |
+| `PRIVATE_DATA_JWT_ISSUER` | `http://127.0.0.1:8084` |
+| `PRIVATE_DATA_JWT_AUDIENCE` | `exchange` |
+| `PRIVATE_DATA_JWT_LEEWAY_SECONDS` | `30` |
 | `PRIVATE_DATA_AUTH_TIMEOUT_SECONDS` | `5` |
 | `PRIVATE_DATA_IDLE_TIMEOUT_SECONDS` | `60` |
 | `PRIVATE_DATA_SLOW_QUEUE` | `256` |
 
 Container-only overrides in Compose use service hostnames
-(`kafka:29092`, `http://s3:4566`, `http://engine-pod:50051`), `0.0.0.0`
-listen addresses, and a named data volume for the pod.
+(`kafka:29092`, `http://s3:4566`, `postgres:5432`, `http://identity:8084`,
+`http://engine-pod:50051`), `0.0.0.0` listen addresses, and named data volumes
+for the pod and identity signing key.
 
 ## Container parity mode
 
-Run all four applications as containers too (multi-stage builds in
+Run all five applications as containers too (multi-stage builds in
 `apps/*/Dockerfile`):
 
 ```sh
 docker compose --profile app up --build
 ```
 
-This starts Kafka, S3, Kafka UI, the initialized topics/bucket, `engine-pod`,
-`order-gateway`, `market-data` and `private-market-data`. From the host:
+This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
+`identity`, `engine-pod`, `order-gateway`, `market-data` and
+`private-market-data`. From the host:
 
+- identity/JWKS: `http://127.0.0.1:8084` (`/.well-known/jwks.json`)
 - gRPC pod: `127.0.0.1:50051`
 - REST gateway: `http://127.0.0.1:8081`
 - public market data: `http://127.0.0.1:8082` (`/v1/ws/market`)
 - private market data: `http://127.0.0.1:8083` (`/v1/ws/private`)
 
-Use `docker compose --profile app logs -f engine-pod order-gateway market-data
-private-market-data` for application logs. The pod container persists WAL in
-the `engine-pod-data` volume; checkpoints still go to the S3 service.
-`docker compose --profile app down` stops the stack; add `-v` (or run
-`./scripts/dev.sh reset`) to wipe volumes and `.dev/`.
+Use `docker compose --profile app logs -f identity engine-pod order-gateway
+market-data private-market-data` for application logs. The pod container
+persists WAL in `engine-pod-data`; identity persists its signing key in
+`identity-data`; users/refresh tokens live in the `postgres-data` volume;
+checkpoints still go to the S3 service. `docker compose --profile app down`
+stops the stack; add `-v` (or run `./scripts/dev.sh reset`) to wipe volumes and
+`.dev/`.
 
-For faster iteration, keep using `./scripts/dev.sh pod`, `gateway`,
+For faster iteration, keep using `./scripts/dev.sh pod`, `identity`, `gateway`,
 `market-data` or `private-data` (host Cargo + cached target directory) while
 dependencies remain in Compose.
 
@@ -298,9 +367,9 @@ recovery from the checkpoint + `engine.wal.commands` tail. If retention gaps,
 missing topics or broker unavailability break fallback, startup refuses that
 symbol.
 
-**Full reset:** `./scripts/dev.sh reset` removes `.dev/` and the Kafka/S3
-volumes. Removing only `.dev/` is not a full reset: Kafka topics can still be
-replayed by fallback recovery.
+**Full reset:** `./scripts/dev.sh reset` removes `.dev/` and the Kafka/S3/
+PostgreSQL volumes. Removing only `.dev/` is not a full reset: Kafka topics can
+still be replayed by fallback recovery.
 
 ## Local-only without Docker
 
@@ -321,11 +390,13 @@ run Kafka fallback.
 ./scripts/e2e.sh
 ```
 
-It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3,
-initializes topics/bucket, builds the debug `engine-pod`, `order-gateway`,
-`market-data` and `private-market-data` binaries, then runs sequential scenarios
-covering:
+It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3 +
+PostgreSQL, initializes topics/bucket, builds the debug `identity`,
+`engine-pod`, `order-gateway`, `market-data` and `private-market-data`
+binaries, then runs sequential scenarios covering:
 
+- identity registration/login/JWKS, refresh rotation + reuse revocation, logout,
+  `/me` auth and duplicate/bad-credential errors,
 - gateway `GET /v1/health` and REST input validation/error mapping,
 - submit, crossing fill and cancel through REST → gRPC → WAL,
 - `engine.wal.commands`, `market.events` and `private.reports` Kafka projections,
@@ -335,12 +406,13 @@ covering:
 - public market-data lazy REST snapshot via engine-pod gRPC +
   live-only WebSocket delta/trade streaming, including unloaded-symbol
   subscriptions, ping/pong, errors and market-data restart,
-- private market-data dev-token auth (`4401`/`4408`), participant-isolated
-  live report streaming (`ack`/`fill`/`done`/`cancel_ack`) and post-auth errors.
+- private market-data JWT auth (`4401`/`4408`), participant-isolated live
+  report streaming (`ack`/`fill`/`done`/`cancel_ack`) and post-auth errors.
 
 The E2E instances listen on alternate ports (`50061`/`50063`/`50064`,
-`18081`, `18086`/`18087`, `18088`/`18089`) but still use the Compose Kafka/S3
-host ports (`9092`/`4566`); stop the normal local dev stack first if it is
+`18081`, `18086`/`18087`, `18088`/`18089`, `18082`/`18083`/`18084`/`18085`)
+but still use the Compose Kafka/S3/PostgreSQL host ports
+(`9092`/`4566`/`55432`); stop the normal local dev stack first if it is
 running.
 The script resets the isolated E2E volumes and `.dev/e2e` state and tears them
 down on exit. With images and build cache warm the scenarios run in roughly

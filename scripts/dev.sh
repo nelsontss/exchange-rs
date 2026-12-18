@@ -8,22 +8,24 @@ ENV_FILE="$ROOT/apps/engine-pod/dev.env"
 GATEWAY_ENV_FILE="$ROOT/apps/order-gateway/dev.env"
 MARKET_DATA_ENV_FILE="$ROOT/apps/market-data/dev.env"
 PRIVATE_DATA_ENV_FILE="$ROOT/apps/private-market-data/dev.env"
+IDENTITY_ENV_FILE="$ROOT/apps/identity/dev.env"
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/dev.sh <command>
 
 Commands:
-  up          Start Kafka/S3/Kafka UI, initialize topics/bucket, run engine-pod in foreground
+  up          Start Kafka/S3/Postgres/Kafka UI, initialize topics/bucket, run engine-pod in foreground
   deps-up     Start dependencies and initialize topics/bucket
   pod         Run engine-pod via Cargo against local dependencies
   gateway     Run order-gateway via Cargo against the local pod
   market-data Run public market-data service via Cargo against local pod/Kafka
   private-data Run private market-data service via Cargo against local Kafka
+  identity    Run identity provider service via Cargo against local Postgres
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
-  reset       Stop containers and wipe .dev/, Kafka and S3 volumes
+  reset       Stop containers and wipe .dev/, Kafka, S3 and Postgres volumes
 
 Host engine-pod defaults:
   ENGINE_POD_ADDR=127.0.0.1:50051
@@ -35,6 +37,8 @@ Host engine-pod defaults:
 Host order-gateway defaults:
   ORDER_GATEWAY_ADDR=127.0.0.1:8081
   ORDER_GATEWAY_POD_URL=http://127.0.0.1:50051
+  ORDER_GATEWAY_JWKS_URL=http://127.0.0.1:8084/.well-known/jwks.json
+  ORDER_GATEWAY_JWT_ISSUER=http://127.0.0.1:8084
   ORDER_GATEWAY_SYMBOLS=BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001
 
 Host market-data defaults:
@@ -43,11 +47,17 @@ Host market-data defaults:
   MARKET_DATA_KAFKA_BROKERS=127.0.0.1:9092
   MARKET_DATA_KAFKA_TOPIC=market.events
 
+Host identity defaults:
+  IDENTITY_ADDR=127.0.0.1:8084
+  IDENTITY_DATABASE_URL=postgres://exchange:exchange@127.0.0.1:55432/identity
+  IDENTITY_ISSUER=http://127.0.0.1:8084
+
 Host private-data defaults:
   PRIVATE_DATA_ADDR=127.0.0.1:8083
   PRIVATE_DATA_KAFKA_BROKERS=127.0.0.1:9092
   PRIVATE_DATA_KAFKA_TOPIC=private.reports
-  PRIVATE_DATA_DEV_TOKENS=dev-token=dev,alice-token=acct-7
+  PRIVATE_DATA_JWKS_URL=http://127.0.0.1:8084/.well-known/jwks.json
+  PRIVATE_DATA_JWT_ISSUER=http://127.0.0.1:8084
 EOF
 }
 
@@ -88,7 +98,9 @@ configure_gateway_env() {
   load_env_defaults "$GATEWAY_ENV_FILE"
   export ORDER_GATEWAY_ADDR="${ORDER_GATEWAY_ADDR:-127.0.0.1:8081}"
   export ORDER_GATEWAY_POD_URL="${ORDER_GATEWAY_POD_URL:-http://127.0.0.1:50051}"
-  export ORDER_GATEWAY_DEV_PARTICIPANT="${ORDER_GATEWAY_DEV_PARTICIPANT:-dev}"
+  export ORDER_GATEWAY_JWKS_URL="${ORDER_GATEWAY_JWKS_URL:-http://127.0.0.1:8084/.well-known/jwks.json}"
+  export ORDER_GATEWAY_JWT_ISSUER="${ORDER_GATEWAY_JWT_ISSUER:-http://127.0.0.1:8084}"
+  export ORDER_GATEWAY_JWT_AUDIENCE="${ORDER_GATEWAY_JWT_AUDIENCE:-exchange}"
   export ORDER_GATEWAY_SYMBOLS="${ORDER_GATEWAY_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 
@@ -101,18 +113,28 @@ configure_market_data_env() {
   export MARKET_DATA_SYMBOLS="${MARKET_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 
+configure_identity_env() {
+  load_env_defaults "$IDENTITY_ENV_FILE"
+  export IDENTITY_ADDR="${IDENTITY_ADDR:-127.0.0.1:8084}"
+  export IDENTITY_DATABASE_URL="${IDENTITY_DATABASE_URL:-postgres://exchange:exchange@127.0.0.1:55432/identity}"
+  export IDENTITY_ISSUER="${IDENTITY_ISSUER:-http://127.0.0.1:8084}"
+  export IDENTITY_AUDIENCE="${IDENTITY_AUDIENCE:-exchange}"
+}
+
 configure_private_data_env() {
   load_env_defaults "$PRIVATE_DATA_ENV_FILE"
   export PRIVATE_DATA_ADDR="${PRIVATE_DATA_ADDR:-127.0.0.1:8083}"
   export PRIVATE_DATA_KAFKA_BROKERS="${PRIVATE_DATA_KAFKA_BROKERS:-127.0.0.1:9092}"
   export PRIVATE_DATA_KAFKA_TOPIC="${PRIVATE_DATA_KAFKA_TOPIC:-private.reports}"
   export PRIVATE_DATA_SYMBOLS="${PRIVATE_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
-  export PRIVATE_DATA_DEV_TOKENS="${PRIVATE_DATA_DEV_TOKENS:-dev-token=dev,alice-token=acct-7}"
+  export PRIVATE_DATA_JWKS_URL="${PRIVATE_DATA_JWKS_URL:-http://127.0.0.1:8084/.well-known/jwks.json}"
+  export PRIVATE_DATA_JWT_ISSUER="${PRIVATE_DATA_JWT_ISSUER:-http://127.0.0.1:8084}"
+  export PRIVATE_DATA_JWT_AUDIENCE="${PRIVATE_DATA_JWT_AUDIENCE:-exchange}"
 }
 
 deps_up() {
   require_docker
-  docker compose up -d --wait kafka s3
+  docker compose up -d --wait kafka s3 postgres
   docker compose run --rm --no-deps kafka-init
   docker compose run --rm --no-deps s3-init
   docker compose up -d kafka-ui
@@ -133,6 +155,7 @@ case "$command" in
     echo "Dependencies ready:"
     echo "  Kafka:      127.0.0.1:9092"
     echo "  S3:         http://127.0.0.1:4566"
+    echo "  Postgres:   postgres://exchange:exchange@127.0.0.1:55432/identity"
     echo "  Kafka UI:   http://127.0.0.1:8080"
     echo "  gRPC:       $ENGINE_POD_ADDR"
     echo "  State:      $ENGINE_POD_DATA_DIR"
@@ -164,6 +187,10 @@ case "$command" in
     configure_private_data_env
     exec cargo run -p private-market-data
     ;;
+  identity)
+    configure_identity_env
+    exec cargo run -p identity
+    ;;
   topics)
     require_docker
     docker compose exec kafka \
@@ -181,7 +208,7 @@ case "$command" in
     require_docker
     docker compose --profile app down -v --remove-orphans
     rm -rf "$ROOT/.dev"
-    echo "Local dev state reset (.dev/, Kafka and S3 volumes removed)."
+    echo "Local dev state reset (.dev/, Kafka, S3 and Postgres volumes removed)."
     ;;
   help|-h|--help)
     usage

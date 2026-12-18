@@ -30,9 +30,13 @@ flowchart LR
     end
 
     CP["Control plane<br/>placement · epochs · presence"]
+    IDP["Identity provider<br/>JWT + JWKS"]
 
-    C -->|"REST commands"| OG
-    C <-->|"private WS"| PMD
+    C -->|"register/login<br/>Bearer JWT / auth frame"| IDP
+    IDP -.->|"JWKS"| OG
+    IDP -.->|"JWKS"| PMD
+    C -->|"REST commands · Bearer JWT"| OG
+    C <-->|"private WS · JWT"| PMD
     OG -->|"gRPC SubmitOrder / CancelOrder"| A
     A -->|"sync order info / reject"| OG
     OG -->|"201 / typed error"| C
@@ -44,7 +48,6 @@ flowchart LR
     EP -.-> EV
     EP -.-> PR
     EV --> MD --> C
-    PR -->|"consume · dedupe · filter"| OG
     CP -.->|"watch: symbol→pod, epoch, config"| OG
     CP -.->|"watch: leases, config"| A
     CP -.->|"presence lookup"| OG
@@ -66,8 +69,11 @@ projected views. No component reads another component's mutable state.
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ order gateway | REST submit/cancel/queries + private WebSocket reports | TLS | order entry is REST; session pinned to one gateway |
-| Client ↔ market-data gateway | public WebSocket | TLS | snapshots, deltas, trades; no order entry |
+| Client ↔ identity provider | register/login/refresh/logout/me REST + public JWKS | TLS | issues Ed25519 JWT access tokens + rotating refresh tokens |
+| Client ↔ order gateway | REST submit/cancel/queries with Bearer JWT | TLS | order entry is REST + `trade` scope; session pinned to one gateway |
+| Client ↔ private market-data service | private WebSocket with `auth` JWT frame | TLS | `read` scope; JWT checked at handshake; live-only reports |
+| Client ↔ public market-data service | public REST + WebSocket | TLS | snapshots, deltas, trades; unauthenticated; no order entry |
+| Identity → gateway/private market-data | JWKS HTTP(S) | TCP | verifiers cache keys offline; identity not on ack path |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, Unix socket when co-located | commands + RPC response; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections/WAL fallback; `acks=all`, idempotent producer |
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for authenticated live WS delivery |
@@ -122,7 +128,9 @@ Backpressure propagates differently on each plane:
 - **Client delivery (Kafka → edge):** private reports are consumed by
   `private-market-data` and routed only to authenticated connections for the
   report participant; slow public/private WebSocket consumers are disconnected
-  (`1013`).
+  (`1013`). Gateway/private `/v1/ws` verification uses cached identity JWKS;
+  identity outages fail closed only on auth/key-miss paths and never block the
+  order data plane.
 
 ## Ordering and consistency
 
@@ -170,6 +178,7 @@ are ignored by clients.
 | Kafka down/lag | matching/acks continue | retries; checkpoints/trimming pause; WAL grows; client streams lag |
 | Control plane unavailable | cached routing/config used | consumers unaffected |
 | Gateway/private-market-data crash | sessions reconnect; no authoritative state lost | private WS reconnects/auth and reconciles via REST |
+| Identity unavailable | new logins/refreshes fail; cached JWKS tokens verify offline | existing private sockets stay connected; reconnects fail closed if no cached keys |
 | Stale symbol ownership | typed `StaleEpoch` (future fencing) | stale owner cannot produce after fence |
 
 Open items: epoch fencing on command and produce paths, the `Transport`

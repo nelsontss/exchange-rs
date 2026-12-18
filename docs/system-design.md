@@ -32,7 +32,7 @@ belongs in the simulator, not the venue.
 ```mermaid
 flowchart LR
     accTitle: exchange-rs architecture
-    accDescr: Clients reach an order gateway that routes commands to engine pods. Each pod runs one actor per symbol with a segmented WAL, checkpoint objects in object storage, and async Kafka projectors. Kafka carries public market events, private participant reports, and WAL command frames for node-loss fallback. Market-data, private market-data and order gateways consume Kafka.
+    accDescr: Clients reach an order gateway that routes commands to engine pods. Each pod runs one actor per symbol with a segmented WAL, checkpoint objects in object storage, and async Kafka projectors. Kafka carries public market events, private participant reports, and WAL command frames for node-loss fallback. Market-data, private market-data and order gateways consume Kafka. The identity provider issues JWTs and JWKS keys used by the gateway and private market-data service.
 
     classDef client fill:#0f172a,stroke:#94a3b8,color:#e2e8f0
     classDef edge fill:#111827,stroke:#6b7280,color:#e5e7eb
@@ -49,9 +49,10 @@ flowchart LR
     end
 
     subgraph EDGE["Edge"]
-        OG["Order gateway<br/>REST auth · rate limit · validation<br/>symbol router"]
+        IDP["Identity provider<br/>register · login · JWT/JWKS<br/>refresh · logout"]
+        OG["Order gateway<br/>JWT auth · rate limit · validation<br/>symbol router"]
         WS["Public market-data service<br/>WebSocket"]
-        PWS["Private market-data service<br/>auth · participant WS"]
+        PWS["Private market-data service<br/>JWT auth · participant WS"]
     end
 
     subgraph CONTROL["Control plane"]
@@ -83,9 +84,15 @@ flowchart LR
         COLD[("Cold DB<br/>full history")]
     end
 
-    TRADE -->|"REST · TLS"| OG
-    BOTS -->|"REST · TLS"| OG
-    TRADE -->|"private WS · TLS"| PWS
+    TRADE -->|"register/login · TLS"| IDP
+    BOTS -->|"register/login · TLS"| IDP
+    IDP -->|"JWT"| TRADE
+    IDP -->|"JWT"| BOTS
+    IDP -.->|"JWKS"| OG
+    IDP -.->|"JWKS"| PWS
+    TRADE -->|"REST · TLS · Bearer JWT"| OG
+    BOTS -->|"REST · TLS · Bearer JWT"| OG
+    TRADE -->|"private WS · TLS · JWT"| PWS
     BOTS -->|"private WS · TLS"| PWS
     OG -->|"gRPC commands<br/>HTTP/2 · mTLS · TCP or UDS"| PA
     OG --> PB
@@ -130,7 +137,7 @@ flowchart LR
     PRES -.->|"presence lookup"| PODS
 
     class TRADE,BOTS,MDC client
-    class OG,WS,PWS edge
+    class IDP,OG,WS,PWS edge
     class PA,PB,PC pod
     class EV,PR,WC bus
     class BOOK,CHART,ARCH,REPLAY consumer
@@ -142,24 +149,27 @@ flowchart LR
 
 | Component | Owns | Must not |
 | --- | --- | --- |
-| [Order gateway](components/order-gateway.md) | client REST, auth, rate limit, stateless validation, symbol/epoch routing | read engines, hold authoritative order state |
+| [Identity provider](components/identity.md) | user registry, password hashing, JWT/JWKS issuance, refresh rotation/logout | be on the order ack path, hold order book/order state |
+| [Order gateway](components/order-gateway.md) | client REST, JWT auth/scope checks, rate limit, stateless validation, symbol/epoch routing | read engines, hold authoritative order state |
 | [Engine pod](components/engine-pod.md) | per-symbol actor threads/mailboxes, engine + order registry, segmented WAL, checkpoints/Snapshotter, WAL/Event projectors | touch another symbol's state, block the actor on Kafka or network I/O |
 | [Control plane](components/control-plane.md) | symbol registry/config, symbol→pod assignment, epochs/leases, presence | be on the order path |
 | [Public market-data service and consumers](components/market-data.md) | public `market.events` consumer, lazy REST book snapshots, live public WS, charts/archive/replay | feed anything back into matching |
-| [Private market-data service](components/private-market-data.md) | authenticated private WS, `private.reports` consumer, participant routing, dev-token verifier seam | expose public data, accept order entry, hold authoritative order state |
+| [Private market-data service](components/private-market-data.md) | JWT-authenticated private WS, `private.reports` consumer, participant routing | expose public data, accept order entry, hold authoritative order state |
 
 ## 5. Communication
 
 | Link | Protocol | Transport | Notes |
 | --- | --- | --- | --- |
-| Client ↔ order gateway | REST submit/cancel/queries | TLS | order entry REST; session pinned to one gateway |
+| Client ↔ identity provider | register/login/refresh/logout/me REST | TLS | issues JWT + rotating refresh tokens; JWKS is public |
+| Client ↔ order gateway | REST submit/cancel/queries | TLS | order entry REST with Bearer JWT; session pinned to one gateway |
 | Client ↔ public market-data service | REST book snapshot + live-only public WebSocket | TLS | snapshot via GET `/v1/book/{symbol}`; deltas/trades live; no order entry |
-| Client ↔ private market-data service | authenticated private WebSocket | TLS | live-only execution reports; token auth; no order entry |
+| Client ↔ private market-data service | JWT-authenticated private WebSocket | TLS | live-only execution reports; JWT at handshake; no order entry |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, or Unix socket when co-located | commands only; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections and WAL fallback; acks=all, idempotent |
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | private reports for authenticated live WS delivery; ACL-isolated |
 | Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | public market data, charts, archive, replay |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
+| Identity → gateway/private market-data | HTTPS/HTTP JWKS | TCP | offline JWT verification keys cached by verifiers; identity not on ack path |
 
 The client-facing contract is [api.md](api.md). Command and event paths are
 separate: synchronous gRPC command RPCs carry requests/order-info responses;
@@ -208,9 +218,10 @@ sequenceDiagram
     A-)OBJ: checkpoint via Snapshotter (async, gated on WAL projection)
 ```
 
-1. Gateway authenticates, validates statelessly (including decimal tick/lot
-   conversion), and routes by symbol to the pod currently holding the symbol
-   lease/epoch.
+1. Gateway verifies the client's Bearer JWT offline against cached identity
+   JWKS, requires `trade` scope, validates statelessly (including decimal
+   tick/lot conversion), and routes by symbol to the pod currently holding the
+   symbol lease/epoch.
 2. The symbol actor assigns `symbol_seq` and `ts` on dequeue, appends the
    command to its segmented WAL, fsyncs, applies to the engine, and only then
    replies. An ack means *durable and applied*, not *resting*.
@@ -242,11 +253,13 @@ overview:
   group-commit WAL segments, checkpoint v3 + async Snapshotter, WAL/Event
   projectors, `matching-engine-rs` 0.2 synchronous collection, `SymbolService`,
   fallback recovery, error taxonomy.
-- [Order gateway](components/order-gateway.md) — REST order edge, auth,
-  validation/routing, response mapping, future query/presence routing.
-- [Private market-data service](components/private-market-data.md) — authenticated
-  private WS, `private.reports` fan-out consumer, participant isolation,
-  dev-token seam, bounded per-participant broadcast buffers.
+- [Identity provider](components/identity.md) — PostgreSQL users, Argon2id
+  credentials, Ed25519 JWT/JWKS, refresh rotation/reuse detection, logout.
+- [Order gateway](components/order-gateway.md) — REST order edge, JWT/scope
+  auth, validation/routing, response mapping, future query/presence routing.
+- [Private market-data service](components/private-market-data.md) — JWT
+  authenticated private WS, `private.reports` fan-out consumer, participant
+  isolation, bounded per-participant broadcast buffers.
 - [Control plane](components/control-plane.md) — symbol registry/config,
   symbol→pod assignment, epochs/leases, presence.
 - [Market data service and consumers](components/market-data.md) — `market.events`
@@ -348,7 +361,9 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
 | Failure | Policy |
 | --- | --- |
 | Client disconnect | private stream is live-only; reconnect/auth and reconcile via REST |
-| Private WS auth failure | invalid token closes `4401`; missing auth within 5s closes `4408` |
+| Identity unavailable | new logins/refreshes fail; cached JWKS tokens still verify offline |
+| Invalid/expired JWT | gateway `401 unauthorized`; private WS close `4401`; missing scope gateway `403 forbidden` |
+| Private WS auth failure | invalid token closes `4401`; missing auth within 5s closes `4408`; unavailable JWKS `1013 auth_unavailable` |
 | Slow private WS consumer | broadcast receiver lag or blocked write; close `1013 slow_consumer` |
 | Slow market-data consumer | bounded queue/cancellation or blocked write; disconnect with `1013`, client resubscribes for a snapshot |
 | Kafka down or lagging | matching continues; WAL projector retries and pauses checkpoints/trimming (WAL grows); Event Projector retries bounded then drops projected events |
@@ -399,9 +414,9 @@ consumer lag. It is not the engine's recovery source beyond the shipped offset.
 ## 14. Deliberately not designed
 
 Automatic failover and HA orchestration, cross-symbol atomicity, accounts,
-balances, fees, margin, risk checks, FIX, authentication specifics, real feed
-ingestion, a UI or chart renderer, market orders, modify/replace, expiry and
-stop orders.
+balances, fees, margin, risk checks, FIX, password reset/email, MFA/OIDC
+provider details, real feed ingestion, a UI or chart renderer, market orders,
+modify/replace, expiry and stop orders.
 
 ## 15. Positions worth challenging
 
