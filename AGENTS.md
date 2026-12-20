@@ -62,6 +62,8 @@ apps/                 deployable binaries (one process per app)
   identity/           PostgreSQL users, Argon2id login, JWT/JWKS, refresh/logout
   market-data/        public-only market.events consumer + REST snapshot + live WS
   private-market-data/ private.reports consumer + authenticated private WS
+  market-simulator/   demo OAuth/gateway bots: Binance/Coinbase venue quotes,
+                      spread ladders, IOC flow, synthetic fallback
 tests/
   e2e/                ignored full-stack E2E crate (identity + gateway + pod + market-data + private-market-data + Kafka + S3 + Postgres)
 docs/                 system design and client API
@@ -137,6 +139,15 @@ cached snapshots from memory, and streams live-only public `delta`/`trade`
 WebSocket events on `/v1/ws/market` (unloaded symbols work; dropped events
 surface as offset gaps and re-seed on snapshot; no snapshot push/`after`
 replay; slow consumers close `1013`).
+`market-simulator` is an optional paper/demo client app that uses only OAuth
+client credentials and gateway REST/cancel plus private WS for fill tracking:
+venue bots quote Binance/Coinbase public best bid/ask as normal GTC orders
+(stale feeds cancel quotes), spread bots post post-only ladders around
+composite/synthetic reference, and flow bots send crossing IOC orders. Default
+feed mode is hybrid (external when fresh, synthetic fallback); integer exact
+tick rounding; active orders keyed by `(symbol, order_id)` with periodic
+max-age refresh and graceful-shutdown cancel. No engine/WAL/Kafka direct
+access; no balances/risk.
 `private-market-data` consumes `private.reports` at current end offsets and
 serves authenticated `/v1/ws/private`: the `auth` frame carries a JWT verified
 offline via `exchange-auth` against cached identity JWKS (`read` scope
@@ -186,6 +197,7 @@ cargo run -p engine-pod
 ./scripts/dev.sh gateway     # local order-gateway REST scaffold
 ./scripts/dev.sh market-data # local public market-data REST/WS service
 ./scripts/dev.sh private-data # local private reports WS service
+./scripts/dev.sh simulator   # local demo venue/spread/flow bots (OAuth + gateway)
 ./scripts/e2e.sh             # full-stack ignored E2E (Docker Kafka/S3/PostgreSQL + real binaries)
 ```
 

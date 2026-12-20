@@ -59,8 +59,8 @@ compose up -d --wait kafka s3 postgres
 compose run --rm --no-deps kafka-init
 compose run --rm --no-deps s3-init
 
-echo "Building engine-pod, order-gateway, market-data, private-market-data and identity..."
-cargo build --locked -p engine-pod -p order-gateway -p market-data -p private-market-data -p identity
+echo "Building engine-pod, order-gateway, market-data, private-market-data, identity and market-simulator..."
+cargo build --locked -p engine-pod -p order-gateway -p market-data -p private-market-data -p identity -p market-simulator
 
 export E2E_BIN_DIR="$ROOT/target/debug"
 export E2E_WORK_DIR="$WORK_DIR"

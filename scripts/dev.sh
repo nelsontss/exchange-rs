@@ -9,6 +9,7 @@ GATEWAY_ENV_FILE="$ROOT/apps/order-gateway/dev.env"
 MARKET_DATA_ENV_FILE="$ROOT/apps/market-data/dev.env"
 PRIVATE_DATA_ENV_FILE="$ROOT/apps/private-market-data/dev.env"
 IDENTITY_ENV_FILE="$ROOT/apps/identity/dev.env"
+SIMULATOR_ENV_FILE="$ROOT/apps/market-simulator/dev.env"
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,7 @@ Commands:
   market-data Run public market-data service via Cargo against local pod/Kafka
   private-data Run private market-data service via Cargo against local Kafka
   identity    Run identity provider service via Cargo against local Postgres
+  simulator   Run synthetic market simulator bots via Cargo against local services
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
@@ -51,6 +53,12 @@ Host identity defaults:
   IDENTITY_ADDR=127.0.0.1:8084
   IDENTITY_DATABASE_URL=postgres://exchange:exchange@127.0.0.1:55432/identity
   IDENTITY_ISSUER=http://127.0.0.1:8084
+
+Host simulator defaults:
+  MARKET_SIM_IDENTITY_URL=http://127.0.0.1:8084
+  MARKET_SIM_GATEWAY_URL=http://127.0.0.1:8081
+  MARKET_SIM_FEED_MODE=hybrid
+  MARKET_SIM_MARKETS=BTC-USD:60000.00:0.01:0.0001,ETH-USD:3000.00:0.01:0.0001
 
 Host private-data defaults:
   PRIVATE_DATA_ADDR=127.0.0.1:8083
@@ -119,6 +127,14 @@ configure_identity_env() {
   export IDENTITY_DATABASE_URL="${IDENTITY_DATABASE_URL:-postgres://exchange:exchange@127.0.0.1:55432/identity}"
   export IDENTITY_ISSUER="${IDENTITY_ISSUER:-http://127.0.0.1:8084}"
   export IDENTITY_AUDIENCE="${IDENTITY_AUDIENCE:-exchange}"
+}
+
+configure_simulator_env() {
+  load_env_defaults "$SIMULATOR_ENV_FILE"
+  export MARKET_SIM_IDENTITY_URL="${MARKET_SIM_IDENTITY_URL:-http://127.0.0.1:8084}"
+  export MARKET_SIM_GATEWAY_URL="${MARKET_SIM_GATEWAY_URL:-http://127.0.0.1:8081}"
+  export MARKET_SIM_FEED_MODE="${MARKET_SIM_FEED_MODE:-hybrid}"
+  export MARKET_SIM_MARKETS="${MARKET_SIM_MARKETS:-BTC-USD:60000.00:0.01:0.0001,ETH-USD:3000.00:0.01:0.0001}"
 }
 
 configure_private_data_env() {
@@ -190,6 +206,10 @@ case "$command" in
   identity)
     configure_identity_env
     exec cargo run -p identity
+    ;;
+  simulator)
+    configure_simulator_env
+    exec cargo run -p market-simulator
     ;;
   topics)
     require_docker

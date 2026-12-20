@@ -123,7 +123,8 @@ services:
   engine-pod:
     build:
       context: .
-      dockerfile: apps/engine-pod/Dockerfile
+      dockerfile: Dockerfile
+      target: engine-pod
     profiles: ["app"]
     env_file:
       - apps/engine-pod/dev.env
@@ -146,7 +147,8 @@ services:
   identity:
     build:
       context: .
-      dockerfile: apps/identity/Dockerfile
+      dockerfile: Dockerfile
+      target: identity
     profiles: ["app"]
     env_file:
       - apps/identity/dev.env
@@ -172,7 +174,8 @@ services:
   order-gateway:
     build:
       context: .
-      dockerfile: apps/order-gateway/Dockerfile
+      dockerfile: Dockerfile
+      target: order-gateway
     profiles: ["app"]
     env_file:
       - apps/order-gateway/dev.env
@@ -192,7 +195,8 @@ services:
   market-data:
     build:
       context: .
-      dockerfile: apps/market-data/Dockerfile
+      dockerfile: Dockerfile
+      target: market-data
     profiles: ["app"]
     env_file:
       - apps/market-data/dev.env
@@ -211,7 +215,8 @@ services:
   private-market-data:
     build:
       context: .
-      dockerfile: apps/private-market-data/Dockerfile
+      dockerfile: Dockerfile
+      target: private-market-data
     profiles: ["app"]
     env_file:
       - apps/private-market-data/dev.env
@@ -227,6 +232,28 @@ services:
         condition: service_completed_successfully
       identity:
         condition: service_healthy
+
+  market-simulator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: market-simulator
+    profiles: ["app"]
+    env_file:
+      - apps/market-simulator/dev.env
+    environment:
+      MARKET_SIM_IDENTITY_URL: http://identity:8084
+      MARKET_SIM_GATEWAY_URL: http://order-gateway:8081
+      MARKET_SIM_PRIVATE_WS_URL: ws://private-market-data:8083/v1/ws/private
+    depends_on:
+      identity:
+        condition: service_healthy
+      engine-pod:
+        condition: service_started
+      order-gateway:
+        condition: service_started
+      private-market-data:
+        condition: service_started
 
 volumes:
   kafka-data:

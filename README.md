@@ -17,8 +17,11 @@ consumes `market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
 snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
 `/v1/ws/market` without authentication. `private-market-data` consumes
 `private.reports` and serves live-only participant-scoped execution reports on
-`/v1/ws/private` authenticated by those JWTs. Pod selection, persisted report
-queries and the other apps are still future work.
+`/v1/ws/private` authenticated by those JWTs. `market-simulator` optionally
+generates demo activity (external Binance/Coinbase-anchored venue bots, spread
+bots and IOC flow bots over the same OAuth + gateway APIs, with synthetic
+fallback). Pod selection, persisted report queries and the other apps are
+still future work.
 
 For local development with Kafka, S3-compatible checkpoints, PostgreSQL and
 Kafka UI, see [docs/local-dev.md](docs/local-dev.md):
@@ -50,6 +53,8 @@ apps/
                      (implementation reference: apps/market-data/README.md)
   private-market-data/ private.reports consumer + authenticated private WS
                      (implementation reference: apps/private-market-data/README.md)
+  market-simulator/  demo venue/spread/flow bots using OAuth + gateway
+                     (implementation reference: apps/market-simulator/README.md)
 docs/                system design, component internals, client API, local dev
 compose.yaml         local Kafka + S3 + PostgreSQL + Kafka UI + optional app containers
 scripts/dev.sh       local dev lifecycle helper
@@ -57,9 +62,9 @@ scripts/e2e.sh       isolated full-stack E2E runner
 tests/e2e/           ignored E2E scenarios (manual/release workflow)
 ```
 
-Implemented apps: `engine-pod`, `order-gateway`, `identity`, `market-data`
-and `private-market-data`; the control plane and remaining consumers will be
-added as their slices start.
+Implemented apps: `engine-pod`, `order-gateway`, `identity`, `market-data`,
+`private-market-data` and `market-simulator`; the control plane and remaining
+consumers will be added as their slices start.
 
 ```sh
 cargo test --workspace

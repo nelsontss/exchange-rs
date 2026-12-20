@@ -2,8 +2,8 @@
 
 Local dev boots `engine-pod` with Kafka, an S3-compatible checkpoint store,
 PostgreSQL and Kafka UI, plus the identity provider, order-gateway REST
-scaffold, public market-data service and private market-data WebSocket
-service.
+scaffold, public market-data service, private market-data WebSocket service and
+optional `market-simulator` demo bots.
 
 ## Prerequisites
 
@@ -22,11 +22,12 @@ service.
 | `s3-init` | `localstack/localstack:4.4` | — | one-shot bucket creation (`exchange-checkpoints`) |
 | `postgres` | `postgres:17-alpine` | `127.0.0.1:55432` | identity users + refresh tokens |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | `http://127.0.0.1:8080` | topic/record browser |
-| `identity` | `apps/identity/Dockerfile` (profile `app`) or `dev.sh identity` | `127.0.0.1:8084` | register/login, OAuth clients, JWT/JWKS, refresh/logout |
-| `engine-pod` | `apps/engine-pod/Dockerfile` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
-| `order-gateway` | `apps/order-gateway/Dockerfile` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
-| `market-data` | `apps/market-data/Dockerfile` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
-| `private-market-data` | `apps/private-market-data/Dockerfile` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
+| `identity` | `Dockerfile` target `identity` (profile `app`) or `dev.sh identity` | `127.0.0.1:8084` | register/login, OAuth clients, JWT/JWKS, refresh/logout |
+| `engine-pod` | `Dockerfile` target `engine-pod` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
+| `order-gateway` | `Dockerfile` target `order-gateway` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
+| `market-data` | `Dockerfile` target `market-data` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
+| `private-market-data` | `Dockerfile` target `private-market-data` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
+| `market-simulator` | `Dockerfile` target `market-simulator` (profile `app`) or `dev.sh simulator` | outbound only | demo venue/spread/flow bots through OAuth + gateway |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
 idempotent producer, topic retention/fallback) and the S3 API through
@@ -52,6 +53,7 @@ Other lifecycle commands:
 ./scripts/dev.sh gateway    # order-gateway REST scaffold via Cargo against local pod
 ./scripts/dev.sh market-data # public market-data REST/WS service against local pod/Kafka
 ./scripts/dev.sh private-data # private market-data WS service against local Kafka + identity JWKS
+./scripts/dev.sh simulator   # demo market-maker/flow bots through OAuth + gateway
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
@@ -198,6 +200,35 @@ messages. Invalid/expired/missing-scope tokens close `4401`; missing auth within
 auth_unavailable`. See
 [components/private-market-data.md](components/private-market-data.md).
 
+## Market simulator
+
+With PostgreSQL, identity, engine-pod, gateway and (optionally) market-data
+running, start the demo bots in another terminal:
+
+```sh
+./scripts/dev.sh simulator
+```
+
+`apps/identity/dev.env` seeds demo OAuth clients (`sim_binance`,
+`sim_coinbase`, `sim_spread_1/2`, `sim_flow_1`) for local dev. In default
+`hybrid` mode the simulator:
+- quotes at fresh Binance/Coinbase public best bid/ask through venue bots,
+- runs post-only spread ladders and IOC flow bots around the composite price,
+- falls back to the synthetic reference when external feeds are stale/down,
+- tracks fills over `/v1/ws/private` and cancels resting orders on shutdown.
+
+Check the live public book and trades through market-data:
+
+```sh
+curl -sS 'http://127.0.0.1:8082/v1/book/BTC-USD?depth=10'
+```
+
+Set `MARKET_SIM_FEED_MODE=synthetic` to disable external feeds/venue bots, or
+`MARKET_SIM_FEED_MODE=external` to disable synthetic fallback. External public
+feeds are optional demo inputs and may be blocked/rate-limited; see
+[`apps/market-simulator/README.md`](../apps/market-simulator/README.md) and
+[components/market-simulator.md](components/market-simulator.md).
+
 ## What you can inspect
 
 - **Identity database:** `postgres://exchange:exchange@127.0.0.1:55432/identity`
@@ -261,7 +292,10 @@ loaded by `scripts/dev.sh gateway`. Market-data defaults live in
 [`apps/private-market-data/dev.env`](../apps/private-market-data/dev.env) and
 are loaded by `scripts/dev.sh private-data`. Identity defaults live in
 [`apps/identity/dev.env`](../apps/identity/dev.env) and are loaded by
-`scripts/dev.sh identity`. Caller environment variables override them.
+`scripts/dev.sh identity`. Simulator defaults live in
+[`apps/market-simulator/dev.env`](../apps/market-simulator/dev.env) and are
+loaded by `scripts/dev.sh simulator`. Caller environment variables override
+them.
 
 Host-run pod defaults applied by `scripts/dev.sh`:
 
@@ -331,6 +365,18 @@ Host-run private market-data defaults:
 | `PRIVATE_DATA_IDLE_TIMEOUT_SECONDS` | `60` |
 | `PRIVATE_DATA_SLOW_QUEUE` | `256` |
 
+Host-run simulator defaults (full table in
+[`apps/market-simulator/README.md`](../apps/market-simulator/README.md)):
+
+| Variable | Value |
+| --- | --- |
+| `MARKET_SIM_IDENTITY_URL` | `http://127.0.0.1:8084` |
+| `MARKET_SIM_GATEWAY_URL` | `http://127.0.0.1:8081` |
+| `MARKET_SIM_FEED_MODE` | `hybrid` |
+| `MARKET_SIM_MARKETS` | `BTC-USD:60000.00:0.01:0.0001,ETH-USD:3000.00:0.01:0.0001` |
+| `MARKET_SIM_SPREAD_CLIENTS` | `sim_spread_1:sim-spread-1-secret,sim_spread_2:sim-spread-2-secret` |
+| `MARKET_SIM_FLOW_CLIENTS` | `sim_flow_1:sim-flow-1-secret` |
+
 Container-only overrides in Compose use service hostnames
 (`kafka:29092`, `http://s3:4566`, `postgres:5432`, `http://identity:8084`,
 `http://engine-pod:50051`), `0.0.0.0` listen addresses, and named data volumes
@@ -338,16 +384,17 @@ for the pod and identity signing key.
 
 ## Container parity mode
 
-Run all five applications as containers too (multi-stage builds in
-`apps/*/Dockerfile`):
+Run all six applications as containers too (multi-stage builds in the root
+`Dockerfile`):
 
 ```sh
 docker compose --profile app up --build
 ```
 
 This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
-`identity`, `engine-pod`, `order-gateway`, `market-data` and
-`private-market-data`. From the host:
+`identity` (seeding demo simulator clients from `apps/identity/dev.env`),
+`engine-pod`, `order-gateway`, `market-data`, `private-market-data` and
+`market-simulator`. From the host:
 
 - identity/JWKS: `http://127.0.0.1:8084` (`/.well-known/jwks.json`)
 - gRPC pod: `127.0.0.1:50051`
@@ -356,7 +403,7 @@ This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
 - private market data: `http://127.0.0.1:8083` (`/v1/ws/private`)
 
 Use `docker compose --profile app logs -f identity engine-pod order-gateway
-market-data private-market-data` for application logs. The pod container
+market-data private-market-data market-simulator` for application logs. The pod container
 persists WAL in `engine-pod-data`; identity persists its signing key in
 `identity-data`; users/refresh tokens live in the `postgres-data` volume;
 checkpoints still go to the S3 service. `docker compose --profile app down`
@@ -364,8 +411,8 @@ stops the stack; add `-v` (or run `./scripts/dev.sh reset`) to wipe volumes and
 `.dev/`.
 
 For faster iteration, keep using `./scripts/dev.sh pod`, `identity`, `gateway`,
-`market-data` or `private-data` (host Cargo + cached target directory) while
-dependencies remain in Compose.
+`market-data`, `private-data` or `simulator` (host Cargo + cached target
+directory) while dependencies remain in Compose.
 
 ## Testing recovery locally
 
@@ -410,8 +457,8 @@ run Kafka fallback.
 ```
 
 It uses an isolated Compose project (`exchange-rs-e2e`), starts Kafka + S3 +
-PostgreSQL, initializes topics/bucket, builds the debug `identity`,
-`engine-pod`, `order-gateway`, `market-data` and `private-market-data`
+PostgreSQL, initializes topics/bucket, builds the debug `identity`, `engine-pod`,
+`order-gateway`, `market-data`, `private-market-data` and `market-simulator`
 binaries, then runs sequential scenarios covering:
 
 - identity registration/login/JWKS, refresh rotation + reuse revocation, logout,
@@ -432,8 +479,8 @@ binaries, then runs sequential scenarios covering:
   exchange pre-seeded E2E OAuth clients for JWTs instead of register/login.
 
 The E2E instances listen on alternate ports (`50061`/`50063`/`50064`,
-`18081`, `18086`/`18087`, `18088`/`18089`, `18082`/`18083`/`18084`/`18085`)
-but still use the Compose Kafka/S3/PostgreSQL host ports
+`18081`, `18086`/`18087`, `18088`/`18089`, `18082`/`18083`/`18084`/`18085`,
+`18091`/`18092`/`18093`, `50065`) but still use the Compose Kafka/S3/PostgreSQL host ports
 (`9092`/`4566`/`55432`); stop the normal local dev stack first if it is
 running.
 The script resets the isolated E2E volumes and `.dev/e2e` state and tears them
