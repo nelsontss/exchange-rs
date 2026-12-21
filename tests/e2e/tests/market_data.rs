@@ -107,6 +107,8 @@ async fn run_scenario() -> Result<(), String> {
 
     let kafka_brokers =
         env::var("E2E_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:9092".to_string());
+    let database_url = env::var("E2E_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://exchange:exchange@127.0.0.1:55432/identity".to_string());
     let s3_endpoint =
         env::var("E2E_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:4566".to_string());
     let pod_addr = "127.0.0.1:50063".to_string();
@@ -160,6 +162,11 @@ async fn run_scenario() -> Result<(), String> {
         ("MARKET_DATA_ENGINE_URL", pod_url.clone()),
         ("MARKET_DATA_KAFKA_BROKERS", kafka_brokers),
         ("MARKET_DATA_KAFKA_TOPIC", "market.events".to_string()),
+        ("MARKET_DATA_DATABASE_URL", database_url),
+        (
+            "MARKET_DATA_HISTORY_GROUP_ID",
+            "market-data-e2e-history".to_string(),
+        ),
         (
             "MARKET_DATA_SYMBOLS",
             "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001".to_string(),
@@ -298,6 +305,30 @@ async fn run_scenario() -> Result<(), String> {
     assert_eq!(bbo["offset"], 5);
     assert_eq!(bbo["bbo"]["bid"], json!(["2000.50", "0.6000"]));
 
+    // Public trade history is projected durably and served as OHLCV candles.
+    let candles = wait_candles(&client, &market_data_url, "ETH-USD").await?;
+    assert_eq!(candles["symbol"], "ETH-USD");
+    assert_eq!(candles["interval"], "1m");
+    let candle = &candles["candles"][0];
+    assert_eq!(candle["open"], "2000.50");
+    assert_eq!(candle["high"], "2000.50");
+    assert_eq!(candle["low"], "2000.50");
+    assert_eq!(candle["close"], "2000.50");
+    assert_eq!(candle["volume"], "0.4000");
+    assert!(candle["ts"].as_str().is_some());
+    let bad_interval = client
+        .get(format!("{market_data_url}/v1/candles/ETH-USD?interval=3m"))
+        .send()
+        .await
+        .map_err(|error| format!("GET bad candles: {error}"))?;
+    assert_eq!(bad_interval.status(), StatusCode::BAD_REQUEST);
+    let unknown_symbol = client
+        .get(format!("{market_data_url}/v1/candles/SOL-USD"))
+        .send()
+        .await
+        .map_err(|error| format!("GET unknown candles: {error}"))?;
+    assert_eq!(unknown_symbol.status(), StatusCode::NOT_FOUND);
+
     // First GET lazily seeds from engine snapshot and returns the current book.
     let snapshot = client
         .get(&book_url)
@@ -371,6 +402,10 @@ async fn run_scenario() -> Result<(), String> {
     let pong = read_ws_json(&mut read, Duration::from_secs(5)).await?;
     assert_eq!(pong["id"], "p-restart");
 
+    // PostgreSQL trade history survives market-data restart.
+    let candles = wait_candles(&client, &market_data_url, "ETH-USD").await?;
+    assert_eq!(candles["candles"][0]["volume"], "0.4000");
+
     let (status, body) = post_order(
         &client,
         &orders_url,
@@ -404,7 +439,31 @@ async fn run_scenario() -> Result<(), String> {
         snapshot["bids"],
         json!([["2000.50", "0.6000"], ["2000.00", "0.2000"]])
     );
-    println!("public market-data lazy snapshot + live WS ok");
+
+    // A second trade at a different price verifies OHLCV aggregation in SQL.
+    let (status, body) = post_order(
+        &client,
+        &orders_url,
+        &md2.access_token,
+        json!({
+            "request_id": "md-4",
+            "symbol": "ETH-USD",
+            "side": "sell",
+            "price": "2000.00",
+            "quantity": "0.7"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "submit crossing sell: {body}");
+    let day_candles = wait_day_candle(&client, &market_data_url).await?;
+    let candle = &day_candles["candles"][0];
+    assert_eq!(candle["open"], "2000.50");
+    assert_eq!(candle["high"], "2000.50");
+    assert_eq!(candle["low"], "2000.00");
+    assert_eq!(candle["close"], "2000.00");
+    assert_eq!(candle["volume"], "1.1000");
+
+    println!("public market-data lazy snapshot + live WS + candles ok");
     Ok(())
 }
 
@@ -478,6 +537,57 @@ async fn post_order(
         .await
         .map_err(|error| format!("decode response from {url}: {error}"))?;
     Ok((status, body))
+}
+
+async fn wait_day_candle(client: &reqwest::Client, market_data_url: &str) -> Result<Value, String> {
+    let url = format!("{market_data_url}/v1/candles/ETH-USD?interval=1d&limit=10");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(response) = client.get(&url).send().await
+            && response.status().is_success()
+        {
+            let body: Value = response
+                .json()
+                .await
+                .map_err(|error| format!("decode day candles: {error}"))?;
+            if body["candles"][0]["volume"] == "1.1000" {
+                return Ok(body);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for day candle at {url}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_candles(
+    client: &reqwest::Client,
+    market_data_url: &str,
+    symbol: &str,
+) -> Result<Value, String> {
+    let url = format!("{market_data_url}/v1/candles/{symbol}?interval=1m&limit=10");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&url).send().await
+            && response.status().is_success()
+        {
+            let body: Value = response
+                .json()
+                .await
+                .map_err(|error| format!("decode candles: {error}"))?;
+            if body["candles"]
+                .as_array()
+                .is_some_and(|candles| !candles.is_empty())
+            {
+                return Ok(body);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for candles at {url}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_tcp(addr: &str, timeout: Duration) -> Result<(), String> {

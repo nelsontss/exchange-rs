@@ -164,6 +164,7 @@ Fetch a lazy public book snapshot (first call seeds from engine-pod gRPC):
 
 ```sh
 curl -sS 'http://127.0.0.1:8082/v1/book/BTC-USD?depth=20'
+curl -sS 'http://127.0.0.1:8082/v1/candles/BTC-USD?interval=1m&limit=200'
 ```
 
 Connect a WebSocket client to `ws://127.0.0.1:8082/v1/ws/market` and send:
@@ -250,7 +251,7 @@ feeds are optional demo inputs and may be blocked/rate-limited; see
 
 ## What you can inspect
 
-- **Identity/private-history PostgreSQL:** `postgres://exchange:exchange@127.0.0.1:55432/identity` (identity tables in `public`; private order history in schema `private_history`)
+- **Identity/private/market-history PostgreSQL:** `postgres://exchange:exchange@127.0.0.1:55432/identity` (identity tables in `public`; private order history in schema `private_history`; public trade history in schema `market_history`)
   (users and hashed refresh-token sessions).
 - **Kafka topics:** `http://127.0.0.1:8080` (Kafka UI). Records are binary
   protobuf/WAL frames, so keys and offsets are visible but payloads are raw
@@ -363,6 +364,8 @@ Host-run market-data defaults:
 | `MARKET_DATA_ENGINE_URL` | `http://127.0.0.1:50051` |
 | `MARKET_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` |
 | `MARKET_DATA_KAFKA_TOPIC` | `market.events` |
+| `MARKET_DATA_DATABASE_URL` | `postgres://exchange:exchange@127.0.0.1:55432/identity` |
+| `MARKET_DATA_HISTORY_GROUP_ID` | `market-data-history` |
 | `MARKET_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
 | `MARKET_DATA_SLOW_QUEUE` | `256` |
 | `MARKET_DATA_MAX_SUBSCRIPTIONS` | `100` |
@@ -426,7 +429,7 @@ This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
 Use `docker compose --profile app logs -f identity engine-pod order-gateway
 market-data private-market-data market-simulator` for application logs. The pod container
 persists WAL in `engine-pod-data`; identity persists its signing key in
-`identity-data`; users/refresh tokens and private order history live in the
+`identity-data`; users/refresh tokens, private order history and public trade history live in the
 `postgres-data` volume; checkpoints still go to the S3 service. `docker compose --profile app down`
 stops the stack; add `-v` (or run `./scripts/dev.sh reset`) to wipe volumes and
 `.dev/`.

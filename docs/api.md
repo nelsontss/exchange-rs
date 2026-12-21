@@ -429,19 +429,48 @@ state.
 `GET /v1/health` returns `{"status": "ok", "ts": "..."}` without
 authentication.
 
-### 4.7 Price history (planned)
+### 4.7 Price history
 
-Public trade-based OHLCV history is planned on top of the at-least-once
-`market.events` stream, to be served by `market-data`:
+Public trade-based OHLCV history is served by `market-data` and built from the
+at-least-once `market.events` stream:
 
 `GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=`
 
-- Public, no authentication; default interval `1m`, supported `1m`, `5m`,
-  `15m`, `1h`, `4h`, `1d`; `limit` default 200, max 1000.
-- Returns chronological ascending candles with `ts`, `open`, `high`, `low`,
-  `close`, and `volume` as decimal strings; empty buckets are omitted.
-- Backed by durable `market_history.trades` rows keyed by `(symbol, offset)`;
-  implementation is the next slice after public event reliability.
+- Public, no authentication.
+- `interval`: default `1m`; supported `1m`, `5m`, `15m`, `1h`, `4h`, `1d`.
+- `from`: optional inclusive RFC3339 lower bound; if omitted, defaults to
+  `limit` buckets before `to`.
+- `to`: optional exclusive RFC3339 upper bound; defaults to now.
+- `limit`: default 200, maximum 1000; if the range contains more buckets, the
+  latest `limit` buckets are returned.
+- Returns chronologically ascending candles:
+
+```json
+{
+  "symbol": "BTC-USD",
+  "interval": "1m",
+  "candles": [
+    {
+      "ts": "2026-12-21T12:00:00.000000Z",
+      "open": "100.50",
+      "high": "100.60",
+      "low": "100.40",
+      "close": "100.55",
+      "volume": "1.5000"
+    }
+  ]
+}
+```
+
+- `open`/`close` are first/last trade prices ordered by `(ts, offset)`;
+  `high`/`low` are bucket extremes; `volume` is summed quantity in decimal
+  units. Empty buckets are omitted.
+- Query errors: `400 invalid_request` (bad interval/timestamp/limit or
+  `from >= to`), `404 unknown_symbol`, `503 service_unavailable` if the
+  history store is unavailable.
+- Backed by durable `market_history.trades` rows keyed by `(symbol, event_offset)`.
+  Candles may lag live trades by consumer lag and are not persisted as a
+  separate resource.
 
 ## 5. Public market-data WebSocket
 

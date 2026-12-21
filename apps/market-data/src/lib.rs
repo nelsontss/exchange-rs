@@ -7,6 +7,7 @@ mod engine;
 mod hub;
 mod ingest;
 mod market;
+mod store;
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 pub use api::router;
 pub use config::MarketDataConfig;
 pub use hub::Hub;
+pub use store::{MarketHistoryStore, TradeHistoryQueries};
 
 /// Starts the always-on Kafka consumer assigned at current end offsets.
 pub async fn start_kafka_consumer(
@@ -22,4 +24,12 @@ pub async fn start_kafka_consumer(
     hub: Arc<Hub>,
 ) -> Result<JoinHandle<()>, String> {
     ingest::start_consumer(config, hub).await
+}
+
+/// Starts the durable PostgreSQL history consumer for public `market.events`.
+pub async fn start_history_consumer(
+    config: &MarketDataConfig,
+    store: Arc<MarketHistoryStore>,
+) -> Result<JoinHandle<()>, String> {
+    ingest::start_history_consumer(config, store).await
 }

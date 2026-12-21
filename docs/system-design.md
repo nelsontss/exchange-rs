@@ -157,7 +157,7 @@ flowchart LR
 | [Order gateway](components/order-gateway.md) | client REST command edge, JWT auth/scope checks, rate limit, stateless validation, symbol/epoch routing | read engines, hold authoritative order state, depend on PostgreSQL for command acks |
 | [Engine pod](components/engine-pod.md) | per-symbol actor threads/mailboxes, engine + order registry, segmented WAL, checkpoints/Snapshotter, WAL/public/private projectors | touch another symbol's state, block the actor on Kafka or network I/O |
 | [Control plane](components/control-plane.md) | symbol registry/config, symbol→pod assignment, epochs/leases, presence | be on the order path |
-| [Public market-data service and consumers](components/market-data.md) | public `market.events` consumer, lazy REST book snapshots, live public WS, charts/archive/replay | feed anything back into matching |
+| [Public market-data service and consumers](components/market-data.md) | public `market.events` live/history consumers, lazy REST book snapshots, live public WS, PostgreSQL trade history + REST candles, archive/replay | feed anything back into matching |
 | [Private market-data service](components/private-market-data.md) | JWT-authenticated private WS, `private.reports` live/history consumers, participant routing, PostgreSQL order read model + REST order queries | expose public data, accept order entry, hold authoritative order state |
 
 ## 5. Communication
@@ -166,12 +166,13 @@ flowchart LR
 | --- | --- | --- | --- |
 | Client ↔ identity provider | register/login/refresh/logout/me + OAuth client management/token REST | TLS | issues JWT + rotating refresh tokens; bots use client_credentials JWTs; JWKS public |
 | Client ↔ order gateway | REST submit/cancel | TLS | order entry REST with Bearer JWT; session pinned to one gateway |
-| Client ↔ public market-data service | REST book snapshot + live-only public WebSocket | TLS | snapshot via GET `/v1/book/{symbol}`; deltas/trades live; no order entry |
+| Client ↔ public market-data service | REST book/candles + live-only public WebSocket | TLS | snapshots via `/v1/book/{symbol}` and `/v1/candles/{symbol}`; deltas/trades live; no order entry |
 | Client ↔ private market-data service | JWT-authenticated private WebSocket + REST order queries | TLS | live-only execution reports; `GET /v1/orders*` with `read` scope; no order entry |
 | Gateway → pod | gRPC unary or bidi stream, protobuf (`SymbolService`) | HTTP/2 over TCP, or Unix socket when co-located | commands only; `try_send`, returns `Overloaded` |
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections and WAL fallback; acks=all, idempotent |
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | live WS consumer at end offsets + durable history consumer (stable group, earliest); ACL-isolated |
-| Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | public market data, charts, archive, replay |
+| Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | live public consumer + durable Trade history consumer (stable group, earliest); archive/replay future |
+| Market data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `market_history.trades` read model; history consumer commits offsets after DB write; candle queries read committed rows |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 | Identity → gateway/private market-data | HTTPS/HTTP JWKS | TCP | offline JWT verification keys cached by verifiers; identity not on ack path |
 | Private market-data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `private_history.orders` read model; history consumer commits Kafka offset after DB tx; REST queries read committed rows |
@@ -277,7 +278,8 @@ overview:
 - [Control plane](components/control-plane.md) — symbol registry/config,
   symbol→pod assignment, epochs/leases, presence.
 - [Market data service and consumers](components/market-data.md) — `market.events`
-  schema, lazy REST snapshot loading, live-only public WS, archive/charts/replay, retention.
+  schema, lazy REST snapshot loading, live-only public WS, durable trade history
+  and REST candles, archive/replay, retention.
 - [Communication internals](components/communication.md) — protocols, gRPC
   transport rationale/fallback, backpressure, ordering, wire contract.
 
@@ -385,7 +387,7 @@ That is the explicit trade.
 - **Archive** consumes `market.events` (and optionally `private.reports` under
   ACL) into the cold DB. It is idempotent and commits offsets after the DB
   write.
-- **Charts** aggregate trades downstream. The venue does not compute candles.
+- **Candles** are computed by `market-data` from PostgreSQL `market_history.trades` for `GET /v1/candles/{symbol}`; charts/analytics can also aggregate `market.events` downstream.
 
 Kafka retention must cover the checkpoint interval plus the maximum tolerated
 consumer lag. It is not the engine's recovery source beyond the shipped offset.

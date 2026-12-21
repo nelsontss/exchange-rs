@@ -2,18 +2,21 @@
 
 Status: public `market-data` service implemented in `apps/market-data`
 (lazy REST book snapshots via engine-pod gRPC + live-only public WebSocket
-event stream). Consumers such as archive, charts/analytics and replay/audit
-tools are design-only future apps. Private reports remain separate on
-`private.reports` and are served by `private-market-data`.
+event stream + durable PostgreSQL trade history and REST candles). Consumers
+such as archive and replay/audit tools remain design-only future apps. Private
+reports remain separate on `private.reports` and are served by
+`private-market-data`.
 
 ## Boundaries and responsibility
 
 `market-data` is a public-only read-side service, not a command gateway:
 
-- consumes `market.events` from Kafka,
+- consumes `market.events` from Kafka with live and durable history consumers,
 - lazily materializes public L2 books from engine-pod snapshots for REST
   `GET /v1/book/{symbol}`,
 - fans out live public events to `/v1/ws/market` subscribers,
+- projects public trades idempotently into PostgreSQL and serves REST
+  `GET /v1/candles/{symbol}`,
 - never consumes `private.reports`, never authenticates clients and never
   sends commands to engine pods.
 
@@ -28,11 +31,14 @@ engine-pod SymbolActor / SymbolEngine snapshot state
         │  GetBookSnapshot(symbol) -> book + latest_command_seq + last_offset
         ▼
 market-data process
-  ├─ Kafka consumer (all partitions assigned at end offsets on boot)
+  ├─ Live Kafka consumer (all partitions at end offsets on boot)
   │    ├─ dedupe by public offset per symbol
   │    ├─ always fans out live events to WS subscribers
   │    └─ applies events to loaded books / buffers while loading
+  ├─ Durable history consumer (stable group, earliest)
+  │    └─ Trade events -> PostgreSQL market_history.trades (commit after write)
   ├─ REST GET /v1/book/{symbol}?depth=20  -> lazy gRPC snapshot + local book
+  ├─ REST GET /v1/candles/{symbol}        -> OHLCV from trade history
   ├─ WS GET /v1/ws/market                 -> live-only delta/trade/pong/error
   └─ GET /v1/health
 ```
@@ -148,39 +154,45 @@ Behavior and isolation:
 
 ## Kafka and scaling notes
 
-- Each `market-data` replica consumes all partitions at end offsets on boot;
-  there is no shared consumer group offsetting and no Kafka commit (offset
-  cursor is intentionally live-only per process). On restart, existing book
-  state is dropped and lazily re-seeded via engine snapshot on first REST GET.
-- No offset commits means Kafka retention only needs to cover live events
-  between service boot and consumption; old events are not replayed at boot.
+- Each `market-data` replica runs a live consumer at end offsets on boot
+  (unique consumer group, no commits) plus a shared history consumer group for
+  PostgreSQL trade projection.
+- The live path keeps its existing no-commit cursor; the history path starts a
+  new group at `earliest` to backfill retained `market.events` and commits only
+  after DB writes. Kafka retention bounds history backfill/outage recovery.
 - Multiple replicas each see the same live stream and maintain independent
   lazy books; clients may land on any replica. REST snapshot offsets can differ
   between replicas by lag, and subsequent WS subscriptions on another replica
-  are live-only (no cross-replica gap replay).
+  are live-only (no cross-replica gap replay). History queries read committed
+  PostgreSQL rows and reflect projection lag.
 - If production needs gapless snapshot + stream handoff or shared book
   snapshots, add a durable snapshot store / history buffer or symbol-sharded
   market-data ownership; this service's modules (`book`, `hub`, `snapshot`)
   are the extension seam.
 
-## Price history (planned next slice)
+## Price history and candles
 
-Public trade history will consume the now at-least-once `market.events` stream
-through a durable history consumer separate from the live consumer:
+Public trade history uses a separate durable consumer and PostgreSQL read model:
 
-- Stable consumer group (`MARKET_DATA_HISTORY_GROUP_ID`, earliest reset),
-  commits Kafka offsets after PostgreSQL transactions.
-- Schema `market_history.trades` in `apps/market-data/migrations/`, keyed by
-  `(symbol, offset)` for idempotency, storing `price_ticks`, `quantity_lots`,
-  `taker_side`, `ts_micros` and `command_seq`; no raw event archive table.
-- Public REST `GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=` computes
-  OHLCV candles from trades (`1m`, `5m`, `15m`, `1h`, `4h`, `1d`; UTC-aligned
-  buckets; empty buckets omitted; decimal formatting via `MARKET_DATA_SYMBOLS`).
-- Query errors: `400 invalid_request`, `404 unknown_symbol`, `503
-  service_unavailable`; live WS/book delivery remains independent of
-  PostgreSQL availability.
-- This slice builds on the reliable public spool/projector checkpoint gate so
-  Kafka outages no longer drop public events before they can be archived.
+- Schema migration `apps/market-data/migrations/0001_market_history.sql`
+  creates `market_history.trades` keyed by `(symbol, event_offset)` with an index on
+  `(symbol, ts_micros, offset)`. No raw event archive or candle table is stored.
+- The history consumer (`ingest/history.rs`) subscribes with stable group
+  `MARKET_DATA_HISTORY_GROUP_ID` (default `market-data-history`), earliest
+  reset, manual offset commit only after the DB insert/skip, and retries DB
+  failures on the current record. It inserts `Trade` events with
+  `ON CONFLICT (symbol, offset) DO NOTHING`; `LevelChanged`/`BboChanged` events
+  advance offsets without DB writes. Malformed records are logged and skipped.
+- `GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=` (public) aggregates
+  trade buckets in PostgreSQL: UTC-aligned integer-microsecond buckets,
+  `open`/`close` by `(ts_micros, offset)`, high/low/sum volume, chronological
+  ascending, empty buckets omitted. Supported intervals: `1m`, `5m`, `15m`,
+  `1h`, `4h`, `1d`; default limit 200, max 1000. Errors: `400 invalid_request`,
+  `404 unknown_symbol`, `503 service_unavailable`.
+- Runtime DB failure only affects history projection/candle queries; live WS
+  and lazy book snapshots still work from in-memory/engine state. The history
+  consumer uses `PRIVATE`-style at-least-once offset handling; duplicate
+  `market.events` records are absorbed by `(symbol, offset)`.
 
 ## Consumer archetypes (future)
 

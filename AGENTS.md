@@ -60,7 +60,7 @@ apps/                 deployable binaries (one process per app)
   engine-pod/         symbol actors with WAL around the matching engine + gRPC services
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
   identity/           PostgreSQL users, Argon2id login, JWT/JWKS, refresh/logout
-  market-data/        public-only market.events consumer + REST snapshot + live WS
+  market-data/        public-only market.events consumers + REST snapshot/candles + live WS
   private-market-data/ private.reports consumers + private WS + PostgreSQL order history/REST
   market-simulator/   demo OAuth/gateway bots: Binance/Coinbase venue quotes,
                       spread ladders, IOC flow, synthetic fallback
@@ -149,7 +149,12 @@ cached snapshots from memory, and streams live-only public `delta`/`trade`
 WebSocket events on `/v1/ws/market` (dedupes repeated Kafka records by
 `(symbol, offset)`; unloaded symbols work; live-only subscriptions may need
 snapshot resync after restart/gaps; no snapshot push/`after` replay; slow
-consumers close `1013`).
+consumers close `1013`). A separate durable consumer group
+(`MARKET_DATA_HISTORY_GROUP_ID`, `MARKET_DATA_DATABASE_URL`) projects `Trade`
+events idempotently into PostgreSQL `market_history.trades` with schema
+migrations in `apps/market-data/migrations/` and serves public OHLCV queries at
+`GET /v1/candles/{symbol}?interval=&from=&to=&limit=` (interval 1m/5m/15m/1h/4h/1d,
+UTC buckets, empty buckets omitted, no fills/raw event table).
 `market-simulator` is an optional paper/demo client app that uses only OAuth
 client credentials and gateway REST/cancel plus private WS for fill tracking:
 venue bots quote Binance/Coinbase public best bid/ask as normal GTC orders

@@ -1,6 +1,7 @@
 //! Environment-based configuration for the public market-data service.
 
 use std::env;
+use std::fmt;
 use std::time::Duration;
 
 use exchange_domain::SymbolSpecs;
@@ -13,6 +14,10 @@ pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:50051";
 pub const DEFAULT_KAFKA_BROKERS: &str = "127.0.0.1:9092";
 /// Default public market events topic.
 pub const DEFAULT_KAFKA_TOPIC: &str = "market.events";
+/// Default PostgreSQL URL for local development (schema `market_history`).
+pub const DEFAULT_DATABASE_URL: &str = "postgres://exchange:exchange@127.0.0.1:55432/identity";
+/// Default Kafka consumer group for durable market-history projection.
+pub const DEFAULT_HISTORY_GROUP_ID: &str = "market-data-history";
 /// Default temporary symbol specs.
 pub const DEFAULT_SYMBOLS: &str = "BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001";
 /// Default max subscriptions per WebSocket connection.
@@ -25,7 +30,7 @@ pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 60;
 pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 5_000;
 
 /// Market-data service configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MarketDataConfig {
     /// HTTP/WebSocket listen address (`MARKET_DATA_ADDR`).
     pub bind_addr: String,
@@ -35,6 +40,10 @@ pub struct MarketDataConfig {
     pub kafka_brokers: String,
     /// Public market events topic (`MARKET_DATA_KAFKA_TOPIC`).
     pub kafka_topic: String,
+    /// PostgreSQL connection URL (`MARKET_DATA_DATABASE_URL`).
+    pub database_url: String,
+    /// Stable Kafka consumer group for market history (`MARKET_DATA_HISTORY_GROUP_ID`).
+    pub history_group_id: String,
     /// Temporary symbol metadata (`MARKET_DATA_SYMBOLS`).
     pub symbols: SymbolSpecs,
     /// Maximum subscriptions per WS connection.
@@ -47,6 +56,25 @@ pub struct MarketDataConfig {
     pub snapshot_timeout: Duration,
 }
 
+impl fmt::Debug for MarketDataConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MarketDataConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("engine_url", &self.engine_url)
+            .field("kafka_brokers", &self.kafka_brokers)
+            .field("kafka_topic", &self.kafka_topic)
+            .field("database_url", &"<redacted>")
+            .field("history_group_id", &self.history_group_id)
+            .field("symbols", &self.symbols)
+            .field("max_subscriptions", &self.max_subscriptions)
+            .field("slow_queue", &self.slow_queue)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("snapshot_timeout", &self.snapshot_timeout)
+            .finish()
+    }
+}
+
 impl MarketDataConfig {
     /// Loads configuration from environment variables with local-dev defaults.
     pub fn from_env() -> Result<Self, String> {
@@ -54,6 +82,8 @@ impl MarketDataConfig {
         let engine_url = env_string("MARKET_DATA_ENGINE_URL", DEFAULT_ENGINE_URL);
         let kafka_brokers = env_string("MARKET_DATA_KAFKA_BROKERS", DEFAULT_KAFKA_BROKERS);
         let kafka_topic = env_string("MARKET_DATA_KAFKA_TOPIC", DEFAULT_KAFKA_TOPIC);
+        let database_url = env_string("MARKET_DATA_DATABASE_URL", DEFAULT_DATABASE_URL);
+        let history_group_id = env_string("MARKET_DATA_HISTORY_GROUP_ID", DEFAULT_HISTORY_GROUP_ID);
         let symbols_raw = env_string("MARKET_DATA_SYMBOLS", DEFAULT_SYMBOLS);
         let symbols = SymbolSpecs::parse(&symbols_raw)?;
         let max_subscriptions =
@@ -84,6 +114,8 @@ impl MarketDataConfig {
             engine_url,
             kafka_brokers,
             kafka_topic,
+            database_url,
+            history_group_id,
             symbols,
             max_subscriptions,
             slow_queue,

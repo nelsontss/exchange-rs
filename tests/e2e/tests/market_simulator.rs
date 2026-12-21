@@ -111,6 +111,8 @@ async fn run_scenario() -> Result<(), String> {
 
     let kafka_brokers =
         env::var("E2E_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:9092".to_string());
+    let database_url = env::var("E2E_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://exchange:exchange@127.0.0.1:55432/identity".to_string());
     let s3_endpoint =
         env::var("E2E_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:4566".to_string());
     let pod_addr = "127.0.0.1:50065".to_string();
@@ -161,6 +163,11 @@ async fn run_scenario() -> Result<(), String> {
         ("MARKET_DATA_ENGINE_URL", pod_url.clone()),
         ("MARKET_DATA_KAFKA_BROKERS", kafka_brokers.clone()),
         ("MARKET_DATA_KAFKA_TOPIC", "market.events".to_string()),
+        ("MARKET_DATA_DATABASE_URL", database_url),
+        (
+            "MARKET_DATA_HISTORY_GROUP_ID",
+            "market-data-sim-e2e-history".to_string(),
+        ),
         ("MARKET_DATA_SYMBOLS", "SIM-USD:0.01:0.0001".to_string()),
         ("MARKET_DATA_MAX_SUBSCRIPTIONS", "100".to_string()),
         ("MARKET_DATA_SLOW_QUEUE", "64".to_string()),

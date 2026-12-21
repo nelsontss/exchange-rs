@@ -48,6 +48,8 @@ Host market-data defaults:
   MARKET_DATA_ENGINE_URL=http://127.0.0.1:50051
   MARKET_DATA_KAFKA_BROKERS=127.0.0.1:9092
   MARKET_DATA_KAFKA_TOPIC=market.events
+  MARKET_DATA_DATABASE_URL=postgres://exchange:exchange@127.0.0.1:55432/identity
+  MARKET_DATA_HISTORY_GROUP_ID=market-data-history
 
 Host identity defaults:
   IDENTITY_ADDR=127.0.0.1:8084
@@ -120,6 +122,8 @@ configure_market_data_env() {
   export MARKET_DATA_ENGINE_URL="${MARKET_DATA_ENGINE_URL:-http://127.0.0.1:50051}"
   export MARKET_DATA_KAFKA_BROKERS="${MARKET_DATA_KAFKA_BROKERS:-127.0.0.1:9092}"
   export MARKET_DATA_KAFKA_TOPIC="${MARKET_DATA_KAFKA_TOPIC:-market.events}"
+  export MARKET_DATA_DATABASE_URL="${MARKET_DATA_DATABASE_URL:-postgres://exchange:exchange@127.0.0.1:55432/identity}"
+  export MARKET_DATA_HISTORY_GROUP_ID="${MARKET_DATA_HISTORY_GROUP_ID:-market-data-history}"
   export MARKET_DATA_SYMBOLS="${MARKET_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
 }
 

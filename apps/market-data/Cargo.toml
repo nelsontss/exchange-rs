@@ -8,7 +8,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
 exchange-api.workspace = true
 exchange-domain.workspace = true
 exchange-proto.workspace = true
@@ -18,8 +20,12 @@ prost.workspace = true
 rdkafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

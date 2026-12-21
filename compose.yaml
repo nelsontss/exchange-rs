@@ -204,6 +204,7 @@ services:
       MARKET_DATA_ADDR: 0.0.0.0:8082
       MARKET_DATA_ENGINE_URL: http://engine-pod:50051
       MARKET_DATA_KAFKA_BROKERS: kafka:29092
+      MARKET_DATA_DATABASE_URL: postgres://exchange:exchange@postgres:5432/identity
     ports:
       - "8082:8082"
     depends_on:
@@ -211,6 +212,8 @@ services:
         condition: service_started
       kafka-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
 
   private-market-data:
     build:

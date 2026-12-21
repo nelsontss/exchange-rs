@@ -108,6 +108,10 @@ impl Hub {
         self.entries.contains_key(symbol)
     }
 
+    pub(crate) fn symbol_spec(&self, symbol: &str) -> Option<SymbolSpec> {
+        self.entries.get(symbol).map(|entry| entry.spec)
+    }
+
     /// Allocates a connection id.
     pub fn next_connection_id(&self) -> u64 {
         self.next_connection.fetch_add(1, Ordering::Relaxed)
@@ -401,6 +405,8 @@ mod tests {
             engine_url: "http://127.0.0.1:1".to_string(),
             kafka_brokers: "127.0.0.1:1".to_string(),
             kafka_topic: "market.events".to_string(),
+            database_url: "postgres://localhost/market_history_test".to_string(),
+            history_group_id: "market-data-history-test".to_string(),
             symbols: exchange_domain::SymbolSpecs::parse("BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001")
                 .expect("symbols"),
             max_subscriptions: 2,

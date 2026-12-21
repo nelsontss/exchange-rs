@@ -14,16 +14,16 @@ against one pod and requires a Bearer JWT with `trade` scope. `identity` owns
 registration, password login, OAuth clients for bots (client-credentials JWT
 issuance), Ed25519 JWT/JWKS, refresh rotation and logout backed by PostgreSQL. `market-data` is the public-only service: it
 consumes `market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
-snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
-`/v1/ws/market` without authentication. `private-market-data` consumes
+snapshots for `GET /v1/book/{symbol}`, streams live-only public updates on
+`/v1/ws/market`, and projects public trades into PostgreSQL for public
+`GET /v1/candles/{symbol}` OHLCV history without authentication. `private-market-data` consumes
 `private.reports` with a live WebSocket consumer and a durable PostgreSQL order
 history consumer; it serves live-only participant-scoped execution reports on
 `/v1/ws/private` and authenticated `GET /v1/orders*` history queries. `market-simulator` optionally
 generates demo activity (external Binance/Coinbase-anchored venue bots, spread
 bots and IOC flow bots over the same OAuth + gateway APIs, with synthetic
-fallback). Pod selection, fills history, public trade/candle price history
-(planned on the at-least-once `market.events` stream) and the other apps are
-still future work.
+fallback). Pod selection, fills history and the other apps are still future
+work.
 
 For local development with Kafka, S3-compatible checkpoints, PostgreSQL and
 Kafka UI, see [docs/local-dev.md](docs/local-dev.md):
@@ -89,6 +89,9 @@ Kafka is enabled).
 Set `ENGINE_POD_KAFKA_BROKERS` to enable Kafka; `ENGINE_POD_KAFKA_TOPIC`
 defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
 `market.events` and `ENGINE_POD_KAFKA_PRIVATE_TOPIC` to `private.reports`.
+`market-data` also uses `MARKET_DATA_DATABASE_URL` (schema `market_history`) and
+`MARKET_DATA_HISTORY_GROUP_ID` for durable public trade history and candle
+queries.
 WAL records are binary frames keyed by symbol and are at-least-once
 (dedupe/recover by `symbol_seq`). Market events are public-safe protobuf records
 with generated contiguous public offsets (deduped by `(symbol, offset)`);
