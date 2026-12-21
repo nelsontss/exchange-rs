@@ -1,0 +1,9 @@
+# Terminate TLS for the public exchange hostname and proxy everything
+# (HTTP, WebSocket upgrades, SPA routes) to the UI container's Nginx.
+#
+# EXCHANGE_HOSTNAME comes from the caddy service environment, e.g.
+# exchange.203.0.113.10.sslip.io or exchange.example.com.
+{$EXCHANGE_HOSTNAME:localhost} {
+	encode zstd gzip
+	reverse_proxy exchange-ui:80
+}

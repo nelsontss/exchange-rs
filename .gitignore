@@ -1,6 +1,8 @@
 /target
 .DS_Store
 .dev/
+.env.prod
+/backups/
 
 /apps/exchange-ui/node_modules/
 /apps/exchange-ui/dist/

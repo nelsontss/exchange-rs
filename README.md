@@ -44,6 +44,11 @@ For hot reload against local services, run `npm ci --prefix apps/exchange-ui`
 once, then `./scripts/dev.sh ui` (Vite on port 5173). See the
 [Exchange UI guide](apps/exchange-ui/README.md) for configuration and tests.
 
+For a single-host free/self-hosted deployment (Oracle Always Free VM,
+Cloudflare R2 checkpoints, Caddy or Cloudflare Tunnel), see
+[docs/deployment.md](docs/deployment.md) and `compose.prod.yaml`. Pushes to
+`main` deploy over SSH after CI succeeds via `.github/workflows/deploy.yml`.
+
 ## Repository layout
 
 Cargo workspace with the system design's deployables as apps (binaries) and
@@ -71,7 +76,9 @@ apps/
                      (implementation reference: apps/market-simulator/README.md)
 docs/                system design, component internals, client API, local dev
 compose.yaml         local Kafka + S3 + PostgreSQL + Kafka UI + optional app containers
+compose.prod.yaml    single-host deployment with R2 checkpoints and Caddy/Tunnel ingress
 scripts/dev.sh       local dev lifecycle helper
+scripts/backup-prod.sh  PostgreSQL dump (+ optional R2 upload) for compose.prod.yaml
 scripts/e2e.sh       isolated full-stack E2E runner
 tests/e2e/           ignored E2E scenarios (manual/release workflow)
 ```

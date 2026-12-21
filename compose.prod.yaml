@@ -1,0 +1,338 @@
+name: exchange-rs-prod
+
+# Production-ish single-host deployment for a small/free VM.
+#
+# Unlike compose.yaml (local dev), this file:
+#   - keeps Kafka, PostgreSQL, gRPC and app ports internal to the Compose network
+#   - stores engine-pod checkpoints in an external S3-compatible store (R2)
+#   - requires injected secrets and a public HTTPS origin
+#   - exposes only the UI on loopback; use the `caddy` or `tunnel` profile for ingress
+#   - makes the simulator opt-in via the `simulator` profile
+#
+# Usage:
+#   cp .env.prod.example .env.prod   # fill in real values, chmod 600
+#   docker compose -f compose.prod.yaml --env-file .env.prod up -d --build
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-symbols: &symbols "${MARKET_DATA_SYMBOLS:?set MARKET_DATA_SYMBOLS}"
+x-database-url: &database-url "postgres://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}"
+x-public-url: &public-url "${EXCHANGE_PUBLIC_URL:?set EXCHANGE_PUBLIC_URL}"
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    hostname: kafka
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: ${KAFKA_PARTITIONS:-6}
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_RETENTION_HOURS:-168}
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    logging: *default-logging
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for topic in engine.wal.commands market.events private.reports; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+            --create --if-not-exists --topic "$$topic" \
+            --partitions ${KAFKA_PARTITIONS:-6} --replication-factor 1 \
+            --config cleanup.policy=delete
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  identity:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: identity
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      IDENTITY_ADDR: 0.0.0.0:8084
+      IDENTITY_DATABASE_URL: *database-url
+      IDENTITY_ISSUER: *public-url
+      IDENTITY_AUDIENCE: ${IDENTITY_AUDIENCE:-exchange}
+      IDENTITY_ACCESS_TTL_SECONDS: ${IDENTITY_ACCESS_TTL_SECONDS:-900}
+      IDENTITY_REFRESH_TTL_SECONDS: ${IDENTITY_REFRESH_TTL_SECONDS:-2592000}
+      IDENTITY_LEEWAY_SECONDS: ${IDENTITY_LEEWAY_SECONDS:-30}
+      IDENTITY_SIGNING_KEY: ${IDENTITY_SIGNING_KEY:?set IDENTITY_SIGNING_KEY}
+      IDENTITY_KEY_ID: ${IDENTITY_KEY_ID:-}
+      IDENTITY_DATA_DIR: /var/lib/identity
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8084/v1/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  engine-pod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: engine-pod
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      ENGINE_POD_ADDR: 0.0.0.0:50051
+      ENGINE_POD_DATA_DIR: /var/lib/engine-pod/data
+      ENGINE_POD_SYMBOLS: ${ENGINE_POD_SYMBOLS:?set ENGINE_POD_SYMBOLS}
+      ENGINE_POD_CHECKPOINT_URL: ${ENGINE_POD_CHECKPOINT_URL:?set ENGINE_POD_CHECKPOINT_URL}
+      ENGINE_POD_CHECKPOINT_INTERVAL: ${ENGINE_POD_CHECKPOINT_INTERVAL:-100}
+      ENGINE_POD_MAILBOX_CAPACITY: ${ENGINE_POD_MAILBOX_CAPACITY:-1024}
+      ENGINE_POD_KAFKA_BROKERS: kafka:29092
+      ENGINE_POD_KAFKA_TOPIC: engine.wal.commands
+      ENGINE_POD_KAFKA_MARKET_TOPIC: market.events
+      ENGINE_POD_KAFKA_PRIVATE_TOPIC: private.reports
+      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?set R2_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?set R2_SECRET_ACCESS_KEY}
+      AWS_DEFAULT_REGION: ${R2_REGION:-auto}
+      AWS_ENDPOINT_URL_S3: ${R2_ENDPOINT_URL:?set R2_ENDPOINT_URL}
+    volumes:
+      - engine-pod-data:/var/lib/engine-pod/data
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  order-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: order-gateway
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      ORDER_GATEWAY_ADDR: 0.0.0.0:8081
+      ORDER_GATEWAY_SYMBOLS: *symbols
+      ORDER_GATEWAY_POD_URL: http://engine-pod:50051
+      ORDER_GATEWAY_JWKS_URL: http://identity:8084/.well-known/jwks.json
+      ORDER_GATEWAY_JWT_ISSUER: *public-url
+      ORDER_GATEWAY_JWT_AUDIENCE: ${IDENTITY_AUDIENCE:-exchange}
+      ORDER_GATEWAY_JWT_LEEWAY_SECONDS: ${JWT_LEEWAY_SECONDS:-30}
+      ORDER_GATEWAY_REQUEST_TIMEOUT_MS: ${ORDER_GATEWAY_REQUEST_TIMEOUT_MS:-5000}
+    depends_on:
+      identity:
+        condition: service_healthy
+      engine-pod:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/v1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  market-data:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: market-data
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MARKET_DATA_ADDR: 0.0.0.0:8082
+      MARKET_DATA_ENGINE_URL: http://engine-pod:50051
+      MARKET_DATA_KAFKA_BROKERS: kafka:29092
+      MARKET_DATA_KAFKA_TOPIC: market.events
+      MARKET_DATA_DATABASE_URL: *database-url
+      MARKET_DATA_HISTORY_GROUP_ID: market-data-history
+      MARKET_DATA_SYMBOLS: *symbols
+      MARKET_DATA_MAX_SUBSCRIPTIONS: ${MARKET_DATA_MAX_SUBSCRIPTIONS:-100}
+      MARKET_DATA_SLOW_QUEUE: ${MARKET_DATA_SLOW_QUEUE:-256}
+      MARKET_DATA_IDLE_TIMEOUT_SECONDS: ${MARKET_DATA_IDLE_TIMEOUT_SECONDS:-60}
+      MARKET_DATA_SNAPSHOT_TIMEOUT_MS: ${MARKET_DATA_SNAPSHOT_TIMEOUT_MS:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      engine-pod:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8082/v1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  private-market-data:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: private-market-data
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      PRIVATE_DATA_ADDR: 0.0.0.0:8083
+      PRIVATE_DATA_KAFKA_BROKERS: kafka:29092
+      PRIVATE_DATA_KAFKA_TOPIC: private.reports
+      PRIVATE_DATA_DATABASE_URL: *database-url
+      PRIVATE_DATA_HISTORY_GROUP_ID: private-market-data-history
+      PRIVATE_DATA_SYMBOLS: *symbols
+      PRIVATE_DATA_JWKS_URL: http://identity:8084/.well-known/jwks.json
+      PRIVATE_DATA_JWT_ISSUER: *public-url
+      PRIVATE_DATA_JWT_AUDIENCE: ${IDENTITY_AUDIENCE:-exchange}
+      PRIVATE_DATA_JWT_LEEWAY_SECONDS: ${JWT_LEEWAY_SECONDS:-30}
+      PRIVATE_DATA_AUTH_TIMEOUT_SECONDS: ${PRIVATE_DATA_AUTH_TIMEOUT_SECONDS:-5}
+      PRIVATE_DATA_IDLE_TIMEOUT_SECONDS: ${PRIVATE_DATA_IDLE_TIMEOUT_SECONDS:-60}
+      PRIVATE_DATA_SLOW_QUEUE: ${PRIVATE_DATA_SLOW_QUEUE:-256}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      identity:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8083/v1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  exchange-ui:
+    build:
+      context: ./apps/exchange-ui
+      args:
+        MARKET_DATA_SYMBOLS: *symbols
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:${EXCHANGE_UI_BIND_PORT:-3000}:80"
+    depends_on:
+      identity:
+        condition: service_healthy
+      market-data:
+        condition: service_started
+      private-market-data:
+        condition: service_started
+      order-gateway:
+        condition: service_started
+
+  market-simulator:
+    profiles: ["simulator"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: market-simulator
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MARKET_SIM_IDENTITY_URL: http://identity:8084
+      MARKET_SIM_GATEWAY_URL: http://order-gateway:8081
+      MARKET_SIM_PRIVATE_WS_URL: ws://private-market-data:8083/v1/ws/private
+      MARKET_SIM_FEED_MODE: ${MARKET_SIM_FEED_MODE:-synthetic}
+      MARKET_SIM_MARKETS: ${MARKET_SIM_MARKETS:-BTC-USD:60000.00:0.01:0.0001,ETH-USD:3000.00:0.01:0.0001}
+      MARKET_SIM_BINANCE_CLIENT: ${MARKET_SIM_BINANCE_CLIENT:-off}
+      MARKET_SIM_COINBASE_CLIENT: ${MARKET_SIM_COINBASE_CLIENT:-off}
+      MARKET_SIM_SPREAD_CLIENTS: ${MARKET_SIM_SPREAD_CLIENTS:-configure-market-sim-spread-clients}
+      MARKET_SIM_FLOW_CLIENTS: ${MARKET_SIM_FLOW_CLIENTS:-configure-market-sim-flow-clients}
+    depends_on:
+      identity:
+        condition: service_healthy
+      engine-pod:
+        condition: service_started
+      order-gateway:
+        condition: service_healthy
+      private-market-data:
+        condition: service_healthy
+
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      EXCHANGE_HOSTNAME: ${EXCHANGE_HOSTNAME:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      exchange-ui:
+        condition: service_started
+
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token
+      - ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      exchange-ui:
+        condition: service_started
+
+volumes:
+  kafka-data:
+  postgres-data:
+  engine-pod-data:
+  caddy-data:
+  caddy-config:
