@@ -27,6 +27,7 @@ optional `market-simulator` demo bots.
 | `order-gateway` | `Dockerfile` target `order-gateway` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 | `market-data` | `Dockerfile` target `market-data` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
 | `private-market-data` | `Dockerfile` target `private-market-data` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated private WS + REST order history queries |
+| `exchange-ui` | `apps/exchange-ui/Dockerfile` (profile `app`) or `dev.sh ui` | `http://localhost:3000` (Compose), `http://localhost:5173` (Vite) | trading terminal and same-origin API proxy |
 | `market-simulator` | `Dockerfile` target `market-simulator` (profile `app`) or `dev.sh simulator` | outbound only | demo venue/spread/flow bots through OAuth + gateway |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
@@ -54,6 +55,7 @@ Other lifecycle commands:
 ./scripts/dev.sh market-data # public market-data REST/WS service against local pod/Kafka
 ./scripts/dev.sh private-data # private market-data WS service against local Kafka + identity JWKS
 ./scripts/dev.sh simulator   # demo market-maker/flow bots through OAuth + gateway
+./scripts/dev.sh ui         # Vite after npm ci --prefix apps/exchange-ui
 ./scripts/dev.sh topics     # list Kafka topics
 ./scripts/dev.sh logs       # follow dependency logs
 ./scripts/dev.sh down       # stop containers, keep volumes
@@ -408,26 +410,37 @@ for the pod and identity signing key.
 
 ## Container parity mode
 
-Run all six applications as containers too (multi-stage builds in the root
-`Dockerfile`):
+Run the six Rust applications and the trading terminal together. Stop any
+host-run exchange binaries using the same ports first. Node and Rust are
+only needed inside the build containers.
 
 ```sh
-docker compose --profile app up --build
+docker compose --profile app up -d --build
 ```
 
 This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
 `identity` (seeding demo simulator clients from `apps/identity/dev.env`),
-`engine-pod`, `order-gateway`, `market-data`, `private-market-data` and
-`market-simulator`. From the host:
+`engine-pod`, `order-gateway`, `market-data`, `private-market-data`,
+`market-simulator` and `exchange-ui`. From the host:
 
+- [trading terminal](http://localhost:3000) (Nginx)
 - identity/JWKS: `http://127.0.0.1:8084` (`/.well-known/jwks.json`)
 - gRPC pod: `127.0.0.1:50051`
 - REST gateway: `http://127.0.0.1:8081`
 - public market data: `http://127.0.0.1:8082` (`/v1/ws/market`)
 - private market data: `http://127.0.0.1:8083` (`/v1/ws/private`)
 
+The UI has a separate build context in `apps/exchange-ui`. Its Node stage
+builds the Vite bundle. Nginx serves the SPA with deep-link fallback, gzip,
+immutable hashed assets and a revalidated index. Its health check reads
+the index. Browser API calls and both WebSocket upgrades use the same origin
+and the routes listed [below](#public-trading-terminal). Compose passes
+`MARKET_DATA_SYMBOLS` to the UI build, gateway and both data services.
+Rebuild after changing it. Keep engine symbols and simulator markets in sync
+when adding or removing pairs.
+
 Use `docker compose --profile app logs -f identity engine-pod order-gateway
-market-data private-market-data market-simulator` for application logs. The pod container
+market-data private-market-data market-simulator exchange-ui` for application logs. The pod container
 persists WAL in `engine-pod-data`; identity persists its signing key in
 `identity-data`; users/refresh tokens, private order history and public trade history live in the
 `postgres-data` volume; checkpoints still go to the S3 service. `docker compose --profile app down`
@@ -522,3 +535,81 @@ credentials; `IDENTITY_SEED_CLIENTS` is dev/test-only and must stay unset in
 production. It exercises the Kafka protocol/client path and S3 API objects,
 not production HA, retention scale or security. The compose dependencies are
 local-development tooling, not a production deployment definition.
+
+## Public trading terminal
+
+Use Node.js 22.12+ and npm. Start the stack and simulator as described above.
+For a read-only connection to an already running stack only the public
+market-data HTTP and WebSocket origin needs to be reachable from Vite.
+
+```sh
+cd apps/exchange-ui
+npm ci
+npm run dev
+```
+
+Open [the terminal](http://127.0.0.1:5173/trade/BTC-USD). Set
+`MARKET_DATA_URL` to override the proxy target (default http://127.0.0.1:8082).
+Pass the same `MARKET_DATA_SYMBOLS` to Vite and the service when changing pairs.
+Vite embeds the symbol, tick and lot list at build time. For static deployment,
+serve `dist/` with SPA fallback and proxy `/v1/book/`, `/v1/candles/` and
+the WebSocket upgrade for `/v1/ws/market` to market-data on the same origin.
+
+For trading, run identity, gateway and private-data alongside the pod and
+market-data. Use **Sign in** or open `/register`. Authentication opens over
+the selected pair and preserves the draft without submitting. Tokens are held
+in memory and refresh automatically. Reloading clears the local session.
+Sign out to revoke the refresh token. The Orders panel shows all pairs and
+the latest 200 reports observed in this session. A reconnect refreshes open
+orders and checks missing orders individually. It cannot replay missed fills.
+After an ambiguous command failure, inspect orders before submitting again.
+
+Browse `/markets` for configured pairs with four-second quotes and the
+last hour of one-minute closes. Favorites are local to the browser. The
+authenticated `/orders` directory pages oldest first, with market and status
+filters. `/orders/{symbol}/{order_id}` opens the durable order and any reports
+observed this session. Use `/account` to check your participant, scopes and
+connection. At `/account/clients`, choose bot scopes (read by default), copy
+the secret before closing the dialog, or revoke an active client. Revocation
+stops future token issuance while existing tokens expire normally.
+
+Use the same routes for static deployment as the Vite development proxy.
+
+| Browser path | Vite upstream variable | Default port |
+| --- | --- | --- |
+| `/v1/auth/*` and `/v1/oauth/clients*` | `IDENTITY_URL` | 8084 |
+| `/gateway/v1/orders*` (strip `/gateway` before forwarding) | `ORDER_GATEWAY_URL` | 8081 |
+| `/v1/orders*` and `/v1/ws/private` (WebSocket upgrade) | `PRIVATE_DATA_URL` | 8083 |
+
+The trade tape starts empty on each subscription. During WAL recovery public
+projection can lag the snapshot. A quiet connection means no new offsets
+for 30 seconds. Historical candles show the latest available UTC bucket.
+Live candles are provisional until reconciled with REST history.
+Use **View candle data** to read an exact, frozen table for the displayed
+interval. Escape closes it. Keyboard selection of a bid or ask puts focus
+on the ticket price. The depth bar compares displayed quantities on each side.
+
+The UI job on pushes and pull requests runs formatting, unit tests,
+TypeScript checks, a production build and Playwright accessibility smoke
+tests with intercepted public data. The manual, release and version-tag E2E
+workflow also runs the `@isolated` scenarios against fresh Rust services
+without a simulator. Automated axe checks cover selected WCAG rules and
+complement keyboard and viewport checks.
+
+```sh
+npm run format:check
+npm test
+npm run build
+# No backend needed for this preview check on port 4173.
+CHROME_CHANNEL=chrome npm run test:smoke
+# Browser tests register a local account and submit/cancel a simulated order.
+# Run with both default pairs, depth, trades and all trading services.
+CHROME_CHANNEL=chrome npm run test:browser
+# Target the running local Compose deployment instead of launching Vite.
+# This includes the Nginx cache, compression and routing checks.
+UI_BASE_URL=http://127.0.0.1:3000 CHROME_CHANNEL=chrome npm run test:browser
+# Or install Playwright Chromium with npx playwright install chromium
+# and run npm run test:browser without CHROME_CHANNEL.
+# Set ISOLATED_UI_URL to a second UI backed by a disposable exchange with
+# an empty BTC-USD book to also test matching, history pagination and OAuth management.
+```

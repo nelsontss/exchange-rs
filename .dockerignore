@@ -4,3 +4,4 @@ target
 data
 coverage
 *.md
+apps/exchange-ui

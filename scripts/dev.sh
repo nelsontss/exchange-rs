@@ -24,6 +24,7 @@ Commands:
   private-data Run private market-data service via Cargo against local Kafka
   identity    Run identity provider service via Cargo against local Postgres
   simulator   Run synthetic market simulator bots via Cargo against local services
+  ui          Run the Vite trading terminal with hot reload (npm ci in apps/exchange-ui first)
   topics      List Kafka topics
   logs        Follow dependency container logs
   down        Stop containers and keep data
@@ -218,6 +219,9 @@ case "$command" in
   simulator)
     configure_simulator_env
     exec cargo run -p market-simulator
+    ;;
+  ui)
+    exec npm --prefix apps/exchange-ui run dev -- "$@"
     ;;
   topics)
     require_docker

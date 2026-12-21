@@ -1,0 +1,396 @@
+.siteLinks,
+.siteLinks a,
+.pageTitle,
+.search,
+.filters,
+.pages,
+.quote,
+.quoteLink strong,
+.tradeLink,
+.identity,
+.copy,
+.scope,
+.manage span,
+.details .panelTitle {
+  display: flex;
+  align-items: center;
+}
+.siteLinks {
+  height: 100%;
+  gap: 24px;
+  margin-left: 12px;
+}
+.siteLinks a {
+  height: 100%;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+  border-bottom: 2px solid transparent;
+}
+.siteLinks a:hover,
+.siteLinks a.active {
+  background: none;
+  color: var(--up);
+  border-color: currentColor;
+}
+.directory {
+  width: min(1160px, 100%);
+  margin: 0 auto;
+  padding: clamp(24px, 5vw, 68px) 24px;
+  gap: 24px;
+}
+.directory h1 {
+  font-size: clamp(25px, 3vw, 34px);
+  letter-spacing: -0.04em;
+  font-weight: 650;
+  margin-bottom: 8px;
+}
+.directory p,
+.directory time,
+.directory dt,
+.pages,
+.headings,
+.event,
+.directory code {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.directory p.sell {
+  color: var(--down);
+}
+.pageTitle {
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.directory button {
+  gap: 7px;
+  padding: 10px 14px;
+}
+.directory .outline,
+.search,
+.filters select,
+.sheet input:not([type="checkbox"]) {
+  background: #121923;
+  border: 1px solid #2b3747;
+  color: #e3eaf5;
+  padding: 10px 13px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.search {
+  gap: 9px;
+  color: var(--muted);
+}
+.search input {
+  color: white;
+  min-width: 0;
+  width: 100%;
+}
+.filters,
+.pages {
+  padding: 14px 20px;
+  gap: 10px;
+}
+.filters {
+  border-bottom: 1px solid var(--border);
+}
+.pages {
+  justify-content: flex-end;
+  border-top: 1px solid var(--border);
+}
+.quoteLink,
+.historyRow,
+.clientRow {
+  display: grid;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 24px;
+  font-size: 13px;
+}
+.quoteLink {
+  flex: 1;
+  grid-template-columns: 1.3fr repeat(3, 1fr) 1.2fr 0.8fr;
+  padding-left: 4px;
+}
+.quote {
+  padding-left: 6px;
+}
+.quoteLink.headings {
+  padding-left: 55px;
+}
+.historyRow {
+  grid-template-columns: 1.32fr 1fr 0.55fr 0.85fr 1.35fr 1fr 18px;
+}
+.historyRow small {
+  display: inline;
+}
+.quote,
+.historyRow,
+.clientRow + .clientRow {
+  border-top: 1px solid var(--border);
+}
+.headings {
+  color: var(--muted);
+  background: #141c28;
+  font-size: 12px;
+  padding-block: 12px;
+  border: 0;
+}
+.tradeLink,
+.manage span,
+.back {
+  justify-self: end;
+  color: var(--up);
+  gap: 6px;
+}
+.back {
+  width: fit-content;
+}
+.trend {
+  max-width: 122px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.badge {
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  width: fit-content;
+  text-transform: capitalize;
+  color: #bfccdc;
+  background: #222c3b;
+}
+.badge.filled {
+  background: #163b35;
+  color: var(--up);
+}
+.badge.open,
+.badge.partially_filled {
+  background: #1b3050;
+  color: #9ec8ff;
+}
+.profileGrid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 18px;
+  align-items: start;
+}
+.sheet,
+.gate {
+  padding: 26px;
+  display: grid;
+  gap: 20px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.gate {
+  justify-items: center;
+  text-align: center;
+  padding: 56px 18px;
+}
+.identity {
+  gap: 14px;
+}
+.identity span {
+  background: #173932;
+  color: var(--up);
+  border-radius: 50%;
+  font-weight: 600;
+  font-size: 22px;
+  display: grid;
+  place-items: center;
+  width: 50px;
+  height: 50px;
+  flex: none;
+}
+.identity h2,
+.manage h2 {
+  font-size: 20px;
+}
+.manage > svg {
+  color: var(--up);
+  width: 26px;
+  height: 26px;
+}
+.directory dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.directory dt {
+  flex: none;
+}
+.directory dd {
+  text-align: right;
+  font-size: 13px;
+}
+.clientRow {
+  grid-template-columns: 2fr 1fr 1.2fr auto;
+  overflow-wrap: anywhere;
+}
+.clientRow code {
+  display: block;
+  margin-top: 6px;
+}
+.danger {
+  background: #391e2a;
+  color: var(--down);
+}
+.details {
+  width: min(475px, 94vw);
+  max-height: 90dvh;
+}
+.details .panelTitle {
+  padding-left: 26px;
+}
+.sheet input:not([type="checkbox"]) {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+}
+.sheet fieldset {
+  display: grid;
+  gap: 12px;
+}
+.sheet legend {
+  margin-bottom: 14px;
+}
+.scope {
+  gap: 10px;
+  font-size: 13px;
+}
+.scope input {
+  accent-color: var(--up);
+  width: 17px;
+  height: 17px;
+}
+.copy {
+  background: #080d14;
+  border-radius: 7px;
+  padding: 10px;
+  justify-content: space-between;
+}
+.copy code {
+  color: #e1e9f4;
+  user-select: all;
+  word-break: break-all;
+}
+@media (max-width: 980px) {
+  .siteLinks {
+    gap: 14px;
+    margin: 0;
+  }
+  header {
+    gap: 12px;
+  }
+  .directory {
+    padding-inline: 14px;
+  }
+  .historyRow,
+  .quoteLink {
+    gap: 8px;
+    font-size: 12px;
+  }
+  .historyRow time {
+    font-size: 11px;
+  }
+}
+@media (max-width: 800px) {
+  header {
+    height: auto;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    gap: 6px;
+  }
+  .siteLinks {
+    order: 5;
+    width: 100%;
+    height: 39px;
+    justify-content: space-around;
+  }
+  .siteLinks a {
+    font-size: 12px;
+  }
+  .directory {
+    gap: 16px;
+  }
+  .profileGrid {
+    grid-template-columns: 1fr;
+  }
+  .historyRow,
+  .quoteLink {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    padding: 16px;
+  }
+  .headings {
+    display: none;
+  }
+  .quoteLink .trend {
+    grid-area: 1/2;
+    justify-self: end;
+    width: 72px;
+  }
+  .tradeLink {
+    justify-self: start;
+  }
+  .quoteLink strong {
+    white-space: nowrap;
+  }
+  .quoteLink .coin {
+    height: 25px;
+    width: 25px;
+    font-size: 18px;
+    margin-right: 6px;
+  }
+  .historyRow > :nth-child(even) {
+    text-align: right;
+  }
+  .historyRow .badge {
+    justify-self: end;
+  }
+  .historyRow svg {
+    display: none;
+  }
+  [data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    margin-bottom: 4px;
+    font-size: 11px;
+  }
+  .filters {
+    padding: 12px;
+    flex-wrap: wrap;
+  }
+  .filters select {
+    flex: 1;
+    min-width: 108px;
+    padding: 9px;
+  }
+  .clientRow {
+    grid-template-columns: 1fr auto;
+    padding: 18px;
+  }
+  .clientRow > div {
+    grid-column: 1/3;
+  }
+  .clientRow button {
+    grid-area: 2/2/4/3;
+  }
+  .sheet {
+    padding: 18px;
+  }
+  .search {
+    width: 100%;
+  }
+  .search input,
+  .sheet input:not([type="checkbox"]) {
+    font-size: 16px;
+  }
+}

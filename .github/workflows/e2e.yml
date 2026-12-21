@@ -11,9 +11,36 @@ on:
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/e2e.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/exchange-ui/package-lock.json
+      - name: Prepare production UI
+        working-directory: apps/exchange-ui
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Run isolated trading and account browser checks
+        env:
+          UI_PREVIEW: "1"
+          ISOLATED_UI_URL: http://127.0.0.1:4173
+        run: |
+          # The preceding Rust suite has released its ports. Start a fresh book
+          # with no simulator so the two test participants control matching.
+          ./scripts/dev.sh deps-up
+          for app in identity pod gateway market-data private-data; do
+            ./scripts/dev.sh "$app" &
+          done
+          for port in 8084 8081 8082 8083; do
+            curl -fsS --retry 20 --retry-delay 2 --retry-connrefused "http://127.0.0.1:$port/v1/health"
+          done
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:8082/v1/book/BTC-USD
+          npm --prefix apps/exchange-ui run test:browser -- --grep @isolated

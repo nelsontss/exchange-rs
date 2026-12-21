@@ -62,12 +62,15 @@ apps/                 deployable binaries (one process per app)
   identity/           PostgreSQL users, Argon2id login, JWT/JWKS, refresh/logout
   market-data/        public-only market.events consumers + REST snapshot/candles + live WS
   private-market-data/ private.reports consumers + private WS + PostgreSQL order history/REST
+  exchange-ui/       React + TypeScript trading terminal (npm, outside Cargo)
   market-simulator/   demo OAuth/gateway bots: Binance/Coinbase venue quotes,
                       spread ladders, IOC flow, synthetic fallback
 tests/
   e2e/                ignored full-stack E2E crate (identity + gateway + pod + market-data + private-market-data + Kafka + S3 + Postgres)
 docs/                 system design and client API
 ```
+
+The standalone `apps/exchange-ui` browser app uses npm and Vite. The terminal reads public market data, authenticates with identity, sends orders through the gateway and reads private orders and live reports from private-market-data. The markets directory uses configured symbols. Order history uses oldest-first opaque cursors. Keep one-time OAuth secrets out of caches, keep tokens in memory, scope order state to the session and symbol, and never retry writes automatically. Compose builds the UI from its own Dockerfile. Keep the Nginx proxy routes aligned with Vite and rebuild after changing `MARKET_DATA_SYMBOLS`. See [local setup](docs/local-dev.md#public-trading-terminal).
 
 Current state: `exchange-domain`, `exchange-proto`, `exchange-api`,
 `exchange-auth`, `engine-pod`, `order-gateway`, `identity`, `market-data` and
@@ -102,10 +105,10 @@ globally unique deterministic `event_id`/`fill_id`, explicit monotonic
 and private reports are appended as one framed frame per command (empty frames
 included) to ephemeral per-symbol disk spools under
 `<data_dir>/<symbol>/public-spool/` and `<data_dir>/<symbol>/private-spool/`;
-the Public/Private Projectors tail them sequentially, retry the current record
-forever until Kafka acks, and advance `public_shipped_seq`/`private_shipped_seq`
-only after all records for the command are acked (spools compact when fully
-consumed). Checkpoints and WAL trimming wait for WAL, public and private
+the Public/Private Projectors read bounded batches of frames, retry the current
+batch forever until Kafka acks every record, and advance
+`public_shipped_seq`/`private_shipped_seq` only after all batches/frames up to
+the command are acked (spools compact when fully consumed). Checkpoints and WAL trimming wait for WAL, public and private
 acknowledgement (`shipped_seq >= last_seq`, `public_shipped_seq >= last_seq`
 and `private_shipped_seq >= last_seq`); startup recreates both spools and
 replays the WAL/Kafka tail per command from the checkpoint. Public consumers
@@ -215,6 +218,8 @@ first slice is actually being built.
 ## Commands
 
 ```sh
+./scripts/dev.sh ui         # Vite on 5173 after npm ci --prefix apps/exchange-ui
+docker compose --profile app up -d --build  # full stack with Nginx UI on 3000
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
@@ -234,6 +239,10 @@ The E2E workflow runs manually, on releases, and on version tags, not on every
 PR.
 
 CI runs fmt check, clippy with `-D warnings`, and the workspace tests.
+In `apps/exchange-ui`, CI runs `npm ci`, `npm run format:check`, `npm test`,
+`npm run build` and `npm run test:smoke` with Playwright Chromium. Keep smoke
+tests independent of backend services. Only run `@isolated` browser tests
+against a disposable exchange without simulator traffic.
 
 ## Keeping docs and this file current
 

@@ -253,7 +253,7 @@ A rejected command changes nothing and creates no order.
 
 ### 4.1 Symbol metadata
 
-`GET /v1/symbols` and `GET /v1/symbols/{symbol}` (scope `read`).
+Planned, currently unavailable. `GET /v1/symbols` and `GET /v1/symbols/{symbol}` (scope `read`).
 
 ```json
 {
@@ -320,8 +320,8 @@ later; a marketable or IOC order that trades immediately still gets the same
 accepted response.
 
 The `201` is returned only after the command is in the WAL, fsynced, and
-applied. A `504` or a dropped connection means the outcome is unknown: retry
-with the same `request_id` and the original response is returned.
+applied. A `504` or a dropped connection means the outcome is unknown. Reconcile
+orders and reports before resubmitting. Gateway idempotency is pending.
 
 ### 4.3 Cancel an order
 
@@ -353,9 +353,8 @@ The `200` confirms that the live order was cancelled and carries the order's
 submitted terms, not execution state. The cancelled quantity and cancel `done`
 report are delivered on the private WebSocket.
 
-Errors: `404 order_not_found`, `409 order_not_active`. An idempotent retry with
-the same `request_id` returns the original `200`, even after the order is
-terminal. A new `request_id` against a terminal order returns
+Errors: `404 order_not_found`, `409 order_not_active`. Returning the original `200` for
+a repeated `request_id` is planned, pending gateway idempotency. A new `request_id` against a terminal order returns
 `409 order_not_active` with `details.status`.
 
 ### 4.4 Query orders
@@ -406,7 +405,7 @@ Order object:
 
 ### 4.5 Book snapshot
 
-`GET /v1/book/{symbol}?depth=20` (scope `read`).
+`GET /v1/book/{symbol}?depth=20` is public. Depth defaults to 20 and accepts 1–100.
 
 ```json
 {
@@ -763,8 +762,9 @@ stateDiagram-v2
 - A rejected submit creates no order and leaves no state.
 - `remaining_quantity` is the unexecuted quantity; for a `cancelled` order it is
   the quantity that was cancelled.
-- `request_id` is the idempotency key for both submit and cancel, scoped to the
-  participant:
+- The gateway does not yet enforce idempotency. Avoid automatic write
+  retries until it does. In the target contract, `request_id` is the idempotency
+  key for both submit and cancel, scoped to the participant:
   - same `request_id` and same payload → the original response, including after
     the order is terminal;
   - same `request_id` and a different payload → `409 request_id_conflict`;

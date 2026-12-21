@@ -1,5 +1,7 @@
 name: exchange-rs
 
+x-symbols: &symbols "${MARKET_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
+
 services:
   kafka:
     image: apache/kafka:3.9.0
@@ -180,6 +182,7 @@ services:
     env_file:
       - apps/order-gateway/dev.env
     environment:
+      ORDER_GATEWAY_SYMBOLS: *symbols
       ORDER_GATEWAY_ADDR: 0.0.0.0:8081
       ORDER_GATEWAY_POD_URL: http://engine-pod:50051
       ORDER_GATEWAY_JWKS_URL: http://identity:8084/.well-known/jwks.json
@@ -201,6 +204,7 @@ services:
     env_file:
       - apps/market-data/dev.env
     environment:
+      MARKET_DATA_SYMBOLS: *symbols
       MARKET_DATA_ADDR: 0.0.0.0:8082
       MARKET_DATA_ENGINE_URL: http://engine-pod:50051
       MARKET_DATA_KAFKA_BROKERS: kafka:29092
@@ -224,6 +228,7 @@ services:
     env_file:
       - apps/private-market-data/dev.env
     environment:
+      PRIVATE_DATA_SYMBOLS: *symbols
       PRIVATE_DATA_ADDR: 0.0.0.0:8083
       PRIVATE_DATA_KAFKA_BROKERS: kafka:29092
       PRIVATE_DATA_DATABASE_URL: postgres://exchange:exchange@postgres:5432/identity
@@ -259,6 +264,24 @@ services:
       order-gateway:
         condition: service_started
       private-market-data:
+        condition: service_started
+
+  exchange-ui:
+    profiles: ["app"]
+    build:
+      context: ./apps/exchange-ui
+      args:
+        MARKET_DATA_SYMBOLS: *symbols
+    ports:
+      - "3000:80"
+    depends_on:
+      identity:
+        condition: service_healthy
+      market-data:
+        condition: service_started
+      private-market-data:
+        condition: service_started
+      order-gateway:
         condition: service_started
 
 volumes:

@@ -33,6 +33,17 @@ Kafka UI, see [docs/local-dev.md](docs/local-dev.md):
 # interact over gRPC; reflection is enabled (grpcurl/grpcui/Postman)
 ```
 
+To run the entire stack, including the [trading terminal](http://localhost:3000),
+stop any host-run exchange processes using the same ports and run:
+
+```sh
+docker compose --profile app up -d --build
+```
+
+For hot reload against local services, run `npm ci --prefix apps/exchange-ui`
+once, then `./scripts/dev.sh ui` (Vite on port 5173). See the
+[Exchange UI guide](apps/exchange-ui/README.md) for configuration and tests.
+
 ## Repository layout
 
 Cargo workspace with the system design's deployables as apps (binaries) and
@@ -55,6 +66,7 @@ apps/
                      (implementation reference: apps/market-data/README.md)
   private-market-data/ private.reports consumers + private WS + PostgreSQL order history/REST
                      (implementation reference: apps/private-market-data/README.md)
+  exchange-ui/       React + TypeScript trading terminal (npm, outside Cargo)
   market-simulator/  demo venue/spread/flow bots using OAuth + gateway
                      (implementation reference: apps/market-simulator/README.md)
 docs/                system design, component internals, client API, local dev
@@ -65,7 +77,7 @@ tests/e2e/           ignored E2E scenarios (manual/release workflow)
 ```
 
 Implemented apps: `engine-pod`, `order-gateway`, `identity`, `market-data`,
-`private-market-data` and `market-simulator`; the control plane and remaining
+`private-market-data`, `market-simulator` and `exchange-ui`; the control plane and remaining
 consumers will be added as their slices start.
 
 ```sh
@@ -99,7 +111,8 @@ private reports carry per-participant order/report fields with globally unique
 deterministic `event_id`/`fill_id` and explicit `report_index`. Public and
 private publication are at-least-once: the actor appends one frame per command
 to ephemeral per-symbol public and private disk spools, the Public/Private
-Projectors retry the current record forever until Kafka acks it, and
+Projectors read bounded batches of frames, retry the current batch forever
+until Kafka acks every record, and
 checkpoints/WAL trimming wait for all three shipped sequences; crash/recovery
 replay may duplicate records, which consumers dedupe by deterministic IDs.
 Private order history is projected into PostgreSQL by `private-market-data`
@@ -129,3 +142,5 @@ networking. Those are this repository's problem, if the use cases need them.
 - What wraps the engine: an account/ledger layer, an order gateway, market data
   fan-out, an admin API?
 - What is the smallest version that is useful?
+
+The [trading terminal](docs/local-dev.md#public-trading-terminal) displays public books, trades and OHLCV charts. Sign in to submit and cancel limit orders, inspect order history, follow live execution reports and manage OAuth clients for bots.

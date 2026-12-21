@@ -1,3 +1,8 @@
 /target
 .DS_Store
 .dev/
+
+/apps/exchange-ui/node_modules/
+/apps/exchange-ui/dist/
+/apps/exchange-ui/test-results/
+/apps/exchange-ui/playwright-report/
