@@ -15,11 +15,18 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
 - **Identifiers** (`order_id`, `fill_id`, `request_id`, `event_id`,
   `next_cursor`) are strings. Clients use `request_id` for retries and the
   venue-assigned `order_id` for all later operations; there are no
-  client-chosen order ids in v1.
+  client-chosen order ids in v1. `event_id` and `fill_id` are globally unique
+  deterministic opaque strings (including a symbol encoding) and are the
+  dedupe keys for private reports; `order_id` is assigned per symbol, so any
+  persistence key must include the symbol (for example `(participant, symbol,
+  order_id)`).
 - **Offsets** are non-negative JSON integers, per symbol, generated contiguously
-  and increasing by one per projected market-data record. Event publication is
-  best-effort, so a live consumer may observe an offset gap after dropped Kafka
-  publication; refetch the REST book snapshot to resynchronize.
+  and increasing by one per projected market-data record. Kafka
+  `market.events` can contain repeated records due to producer retries or
+  recovery replay; the live service deduplicates by `(symbol, offset)` and
+  never forwards a duplicate offset to WebSocket subscribers. Event publication
+  is best-effort, so a live consumer may observe an offset gap after dropped
+  Kafka publication; refetch the REST book snapshot to resynchronize.
 - **Timestamps** (`ts`) are RFC 3339 in UTC with microseconds, e.g.
   `"2026-12-14T12:00:00.123456Z"`.
 - **Order entry is REST.** Fills, cancels and rejects are pushed on the private
@@ -373,7 +380,7 @@ terminal. A new `request_id` against a terminal order returns
 {
   "fills": [
     {
-      "fill_id": "fill-0000000012-0",
+      "fill_id": "fill-4254432d555344-12-0",
       "request_id": "req-001",
       "order_id": "12",
       "symbol": "BTC-USD",
@@ -521,8 +528,11 @@ Guarantees:
   subscriptions receive only that channel's event offsets.
 - Public market-data messages never expose participant, request, order or fill
   ids.
-- Public event publication is best-effort; dropped records appear as offset
-  gaps. Reconnect/refetch `GET /v1/book/{symbol}` to resynchronize the book.
+- Live public events are deduplicated by `(symbol, offset)`: repeated Kafka
+  records or replayed offsets never produce duplicate WebSocket messages or
+  book updates within a process lifetime. Event publication is best-effort;
+  dropped records appear as offset gaps. Reconnect/refetch
+  `GET /v1/book/{symbol}` to resynchronize the book.
 - A slow consumer is disconnected with `1013` (`slow_consumer`); reconnect and
   refetch `GET /v1/book/{symbol}` if needed.
 
@@ -547,9 +557,15 @@ loaded).
 
 ### 6.1 Server messages
 
-All messages carry a unique `event_id` and a `ts`. Reports for one symbol are
-delivered in order; there is no ordering across symbols. The client dedupes by
-`event_id`.
+All messages carry a globally unique deterministic `event_id` and a `ts`;
+fills additionally carry a globally unique deterministic `fill_id`. Reports
+for one symbol are delivered in order; there is no ordering across symbols.
+`private-market-data` drops duplicate or stale live reports per
+`(participant, symbol)` using the envelope's monotonic
+`(command_seq, report_index)` watermark. Clients must still treat
+`event_id` and `fill_id` as globally unique idempotency keys: the live
+watermarks reset on service restart/reconnect and Kafka replay can repeat
+reports, so dedupe by these IDs across reconnects and restarts.
 
 Accepted submit:
 
@@ -609,8 +625,8 @@ Fill:
 ```json
 {
   "type": "fill",
-  "event_id": "evt-...",
-  "fill_id": "fill-0000000012-0",
+  "event_id": "evt-4254432d555344-12-0",
+  "fill_id": "fill-4254432d555344-12-0",
   "request_id": "req-001",
   "order_id": "12",
   "symbol": "BTC-USD",
@@ -657,10 +673,11 @@ Order finished:
   disconnected client.
 - On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`
   and `GET /v1/fills` from the last cursor you processed; then consume the live
-  stream. Overlapping reports are expected; dedupe by `event_id` and
-  `fill_id`. Private report publication is best-effort (bounded retries, then
-  dropped); persisted queryable report resources will back REST reconciliation
-  in a future slice.
+  stream. Overlapping and replayed reports are expected because publication is
+  at-least-once under retries/recovery; dedupe by the globally unique
+  `event_id` and `fill_id`. Private report publication is currently best-effort
+  (each record is retried with bounded attempts, then dropped); persisted
+  queryable report resources will back REST reconciliation in a future slice.
 - Slow consumers (`1013 slow_consumer`) and idle connections (60s without
   client traffic) are closed; reconnect and resynchronize.
 - The stream carries `ack`, `reject` and `cancel_ack` for commands submitted

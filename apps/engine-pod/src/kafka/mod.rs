@@ -21,7 +21,7 @@ use std::fmt;
 use crate::wal::{self, WalError, WalRecord};
 
 pub(crate) use event_collector::{EventBatch, EventProjection, ProjectionError};
-pub(crate) use event_projector::EventProjector;
+pub(crate) use event_projector::{EventProjector, EventSenders};
 pub(crate) use rdkafka::{RdKafkaEventPublisher, RdKafkaWalPublisher, RdKafkaWalSource};
 pub(crate) use wal_projector::WalProjector;
 

@@ -401,7 +401,8 @@ mod tests {
             engine_url: "http://127.0.0.1:1".to_string(),
             kafka_brokers: "127.0.0.1:1".to_string(),
             kafka_topic: "market.events".to_string(),
-            symbols: exchange_domain::SymbolSpecs::parse("BTC-USD:0.01:0.0001").expect("symbols"),
+            symbols: exchange_domain::SymbolSpecs::parse("BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001")
+                .expect("symbols"),
             max_subscriptions: 2,
             slow_queue: 1,
             idle_timeout: Duration::from_secs(60),
@@ -410,18 +411,56 @@ mod tests {
         Hub::new(&config).expect("hub")
     }
 
-    fn level_event(offset: u64) -> MarketEventEnvelope {
+    fn level_event_for(symbol: &str, offset: u64) -> MarketEventEnvelope {
         MarketEventEnvelope {
             offset,
             command_seq: offset,
             ts_micros: 1,
-            symbol: "BTC-USD".to_string(),
+            symbol: symbol.to_string(),
             kind: Some(market_event_envelope::Kind::LevelChanged(LevelChanged {
                 side: ProtoSide::Buy as i32,
                 price_ticks: 100,
                 quantity_lots: 1,
             })),
         }
+    }
+
+    fn level_event(offset: u64) -> MarketEventEnvelope {
+        level_event_for("BTC-USD", offset)
+    }
+
+    #[tokio::test]
+    async fn duplicate_public_offsets_are_ignored_per_symbol() {
+        let hub = test_hub();
+        let (btc_tx, mut btc_rx) = mpsc::channel(8);
+        let (eth_tx, mut eth_rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        hub.subscribe(1, "btc", "BTC-USD", CHANNEL_BOOK, btc_tx, cancel.clone())
+            .expect("subscribe btc");
+        hub.subscribe(1, "eth", "ETH-USD", CHANNEL_BOOK, eth_tx, cancel.clone())
+            .expect("subscribe eth");
+
+        hub.handle_event(level_event(1));
+        // Immediate duplicate is ignored and never reaches subscribers.
+        hub.handle_event(level_event(1));
+        let first = btc_rx.recv().await.expect("BTC offset 1");
+        assert!(first.contains("\"type\":\"delta\""));
+        assert!(btc_rx.try_recv().is_err());
+
+        hub.handle_event(level_event(2));
+        let second = btc_rx.recv().await.expect("BTC offset 2");
+        assert!(second.contains("\"offset\":2"));
+        // Duplicate below the advanced watermark is also ignored.
+        hub.handle_event(level_event(1));
+        assert!(btc_rx.try_recv().is_err());
+
+        // The same numeric offset on another symbol is independent.
+        hub.handle_event(level_event_for("ETH-USD", 1));
+        let eth = eth_rx.recv().await.expect("ETH offset 1");
+        assert!(eth.contains("ETH-USD"));
+        assert!(btc_rx.try_recv().is_err());
+        assert!(!cancel.is_cancelled());
+        hub.remove_connection(1);
     }
 
     #[tokio::test]

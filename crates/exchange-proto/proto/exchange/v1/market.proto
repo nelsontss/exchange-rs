@@ -71,6 +71,9 @@ message PrivateReportEnvelope {
     FillReport fill = 9;
     DoneReport done = 10;
   }
+
+  // Monotonic per-report index within command_seq; used for live deduplication.
+  uint64 report_index = 11;
 }
 
 message AckReport {

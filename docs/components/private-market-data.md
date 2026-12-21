@@ -93,6 +93,10 @@ flowchart TB
   broadcast across participants.
 - Unknown participants or symbols are dropped with a warning; malformed report
   enums/formatting are dropped before any send.
+- The hub keeps a monotonic `(command_seq, report_index)` watermark per
+  `(participant, symbol)` and drops duplicate or stale reports before fan-out.
+  Watermarks live with the participant's active subscriber map and are removed
+  when its last connection disconnects.
 - The serialized JSON never includes the internal `participant` field.
 
 ## Kafka consumption
@@ -105,6 +109,10 @@ flowchart TB
   participant. Streams are live-only and best-effort: there is no replay for
   disconnected/unauthenticated clients, and upstream engine-pod projection can
   drop reports during Kafka outages.
+- Within a running process, duplicate/stale reports are filtered by the hub
+  watermarks before broadcast. Across restarts/reconnects the watermarks reset;
+  Kafka replay/retry can still repeat reports, so the client dedupe contract is
+  by globally unique `event_id` and `fill_id`.
 - Ordering per participant/symbol follows Kafka key `participant:symbol`
   partitioning; there is no global ordering across symbols.
 
@@ -127,7 +135,9 @@ flowchart TB
   - `CancelAckReport` → `cancel_ack` with formatted `order`
   - `FillReport` → `fill` with decimal price/quantity, side/role/taker_side
   - `DoneReport` → `done` with reason and filled/remaining decimals
-  - All messages carry deterministic `event_id` and RFC3339 `ts`.
+  - All messages carry globally unique deterministic `event_id` and RFC3339
+    `ts`; fills carry globally unique deterministic `fill_id`. The internal
+    envelope also carries monotonic `report_index` used for live dedupe.
 
 ## Failure model
 
@@ -138,6 +148,7 @@ flowchart TB
 | JWKS unavailable with no cached keys | close `1013 auth_unavailable` |
 | Kafka down/lagging at boot | startup fails; if running, consumer lag delays reports |
 | Malformed/unknown report | logged and dropped; service continues |
+| Duplicate/stale report | dropped by per-`(participant, symbol)` `(command_seq, report_index)` watermark |
 | Slow WebSocket client | broadcast receiver lags or write blocks → close `1013 slow_consumer` |
 | Client disconnect | connection removed; live-only reports not replayed |
 | Private service restart | existing sockets disconnect; clients reconnect/auth and reconcile via future REST report resources |

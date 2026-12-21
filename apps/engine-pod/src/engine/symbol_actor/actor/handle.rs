@@ -33,7 +33,7 @@ pub(crate) struct SymbolActorHandle {
     _thread: Option<JoinHandle<()>>,
     _snapshotter: Option<tokio::task::JoinHandle<()>>,
     _projector: Option<tokio::task::JoinHandle<()>>,
-    _event_projector_task: Option<tokio::task::JoinHandle<()>>,
+    _event_projector_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl SymbolActorHandle {
@@ -86,12 +86,12 @@ impl SymbolActorHandle {
         };
         let require_shipped = projector_task.is_some();
 
-        let (event_projector_task, event_sender) = match event_publisher {
+        let (event_projector_tasks, event_senders) = match event_publisher {
             Some(publisher) => {
-                let (task, sender) = EventProjector::spawn(symbol.clone(), publisher);
-                (Some(task), Some(sender))
+                let (tasks, senders) = EventProjector::spawn(symbol.clone(), publisher);
+                (tasks, Some(senders))
             }
-            None => (None, None),
+            None => (Vec::new(), None),
         };
 
         let (snapshot_sender, snapshot_receiver) = crossbeam_channel::bounded(16);
@@ -120,7 +120,7 @@ impl SymbolActorHandle {
                     notify,
                     require_shipped,
                     recovered_events,
-                    event_sender,
+                    event_senders,
                     checkpoint_in_flight: false,
                 }
                 .run();
@@ -133,7 +133,7 @@ impl SymbolActorHandle {
             _thread: Some(thread),
             _snapshotter: Some(snapshotter),
             _projector: projector_task,
-            _event_projector_task: event_projector_task,
+            _event_projector_tasks: event_projector_tasks,
         }
     }
 
@@ -194,7 +194,7 @@ impl Drop for SymbolActorHandle {
         if let Some(task) = self._snapshotter.take() {
             task.abort();
         }
-        if let Some(task) = self._event_projector_task.take() {
+        for task in self._event_projector_tasks.drain(..) {
             task.abort();
         }
     }

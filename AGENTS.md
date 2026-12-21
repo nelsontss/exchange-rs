@@ -96,12 +96,18 @@ continues. The authoritative symbol actor applies committed commands with
 `matching-engine-rs` 0.2 synchronous event collection
 (`submit_collecting`/`cancel_collecting`) and projects public-safe events
 (Trade/LevelChanged/BboChanged, contiguous generated public offset) and
-per-participant private reports (Ack/Reject/CancelAck/Fill/Done, deterministic
-event ids) in-process during live apply and recovery replay. A per-symbol async
-Event Projector receives those batches over a bounded fire-and-forget channel
-and publishes them to `market.events`/`private.reports`, retrying with backoff
-up to a bounded attempt limit and dropping on exhaustion. Event projections are
-best-effort: checkpoints and WAL trimming wait only for the WAL Projector
+per-participant private reports (Ack/Reject/CancelAck/Fill/Done, globally
+unique deterministic `event_id`/`fill_id`, explicit monotonic `report_index`)
+in-process during live apply and recovery replay. Two independent per-symbol
+async Event Projectors (public and private) receive those slices over separate
+bounded fire-and-forget channels (capacity 1024 each), publish records
+sequentially, retry only the current record with backoff up to a bounded
+attempt limit, and drop that record on exhaustion. Event projections are
+best-effort and do not gate checkpoints: public consumers dedupe by
+`(symbol, offset)`; the private WS hub drops duplicate/stale reports using
+per-`(participant, symbol)` monotonic `(command_seq, report_index)` watermarks,
+and clients still dedupe by global `event_id`/`fill_id` across restarts.
+Checkpoints and WAL trimming wait only for the WAL Projector
 (`shipped_seq >= last_seq`); Kafka event/WAL loss on the WAL path still pauses
 checkpoints and grows WAL. Public snapshots are computed on demand by the actor at a command boundary
 (authoritative `SymbolEngine` book + `latest_command_seq` + actor
@@ -136,9 +142,10 @@ Signing keys persist in `IDENTITY_DATA_DIR` for dev or come from
 `MarketDataService.GetBookSnapshot` (authoritative `SymbolEngine` book + WAL
 `latest_command_seq` + actor `last_offset`) on `GET /v1/book/{symbol}`, serves
 cached snapshots from memory, and streams live-only public `delta`/`trade`
-WebSocket events on `/v1/ws/market` (unloaded symbols work; dropped events
-surface as offset gaps and re-seed on snapshot; no snapshot push/`after`
-replay; slow consumers close `1013`).
+WebSocket events on `/v1/ws/market` (dedupes repeated Kafka records by
+`(symbol, offset)`; unloaded symbols work; dropped events surface as offset
+gaps and re-seed on snapshot; no snapshot push/`after` replay; slow consumers
+close `1013`).
 `market-simulator` is an optional paper/demo client app that uses only OAuth
 client credentials and gateway REST/cancel plus private WS for fill tracking:
 venue bots quote Binance/Coinbase public best bid/ask as normal GTC orders
@@ -153,8 +160,9 @@ serves authenticated `/v1/ws/private`: the `auth` frame carries a JWT verified
 offline via `exchange-auth` against cached identity JWKS (`read` scope
 required; JWT expiry checked at handshake only), resolving participant from
 `sub`; `auth_ok` after 4401/4408 failure handling, participant-only routing via
-per-participant bounded broadcast channels, slow-consumer close `1013`, and
-live-only reports. Public `market-data` stays unauthenticated. Password
+per-participant bounded broadcast channels with per-symbol `(command_seq,
+report_index)` dedupe watermarks while connected, slow-consumer close `1013`,
+and live-only reports. Public `market-data` stays unauthenticated. Password
 reset/email, key rotation, MFA/OIDC, idempotency table, pod selection,
 presence-based report routing, persisted report REST resources and epoch
 fencing are still future work. Public/private JSON message formatting and

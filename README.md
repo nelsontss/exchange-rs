@@ -88,11 +88,14 @@ defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
 `market.events` and `ENGINE_POD_KAFKA_PRIVATE_TOPIC` to `private.reports`.
 WAL records are binary frames keyed by symbol and are at-least-once
 (dedupe/recover by `symbol_seq`). Market events are public-safe protobuf records
-with generated contiguous public offsets; private reports carry per-participant
-order/report fields with deterministic event ids. Event projection is
-best-effort: the Event Projector retries publishes with bounded attempts and
-drops on exhaustion; snapshots/public re-seeding and future persisted private
-report resources cover loss. Without brokers configured the pod runs local-only
+with generated contiguous public offsets (deduped by `(symbol, offset)`);
+private reports carry per-participant order/report fields with globally unique
+deterministic `event_id`/`fill_id` and explicit `report_index`. Event projection
+is best-effort: independent public/private Event Projectors publish records
+sequentially, retry only the current record with bounded attempts, and drop on
+exhaustion; live consumers dedupe, snapshots/public re-seeding cover public
+loss, and reliable private publication/persisted private report resources are
+future slices. Without brokers configured the pod runs local-only
 (no projectors / Kafka fallback).
 With Kafka enabled, a missing local WAL directory on startup triggers
 node-loss fallback from the checkpoint object + Kafka tail; retention gaps or

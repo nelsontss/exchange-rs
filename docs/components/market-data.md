@@ -78,7 +78,13 @@ market-data process
   a fresh snapshot. Because event publication is best-effort, drops appear as
   offset gaps and are healed by snapshot reload; WS subscribers remain connected
   and keep receiving live events while a REST symbol is unloaded/gapped.
-- Duplicate Kafka records with `offset <= seen_offset` are ignored globally.
+- Duplicate Kafka records are deduplicated by `(symbol, offset)`: each symbol
+  tracks its highest seen offset and records with `offset <= seen_offset` are
+  dropped before WS fan-out and book application. Repeated offsets from
+  producer retries or recovery replay therefore never reach subscribers or
+  advance the book. Kafka `market.events` can still contain duplicates; durable
+  consumers (archive/read model) must use `UNIQUE (symbol, offset)` or
+  equivalent idempotent inserts.
 - History replay (`after`) is intentionally not implemented in this slice; WS
   is live-only from subscription time.
 

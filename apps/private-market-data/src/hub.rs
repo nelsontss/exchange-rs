@@ -15,6 +15,7 @@ use crate::config::PrivateDataConfig;
 struct ParticipantSubscribers {
     sender: broadcast::Sender<Arc<str>>,
     connections: HashSet<u64>,
+    watermarks: HashMap<String, (u64, u64)>,
 }
 
 /// Hub of authenticated private connections keyed by participant.
@@ -62,6 +63,7 @@ impl Hub {
             ParticipantSubscribers {
                 sender,
                 connections: HashSet::new(),
+                watermarks: HashMap::new(),
             }
         });
         channel.connections.insert(conn_id);
@@ -105,10 +107,18 @@ impl Hub {
                 return;
             }
         };
-        let subscribers = self.subscribers.lock().expect("subscribers lock");
-        if let Some(channel) = subscribers.get(&participant) {
-            let _ = channel.sender.send(message);
+        let mut subscribers = self.subscribers.lock().expect("subscribers lock");
+        let Some(channel) = subscribers.get_mut(&participant) else {
+            return;
+        };
+        let incoming = (report.command_seq, report.report_index);
+        if let Some(last) = channel.watermarks.get(&report.symbol)
+            && incoming <= *last
+        {
+            return;
         }
+        channel.watermarks.insert(report.symbol.clone(), incoming);
+        let _ = channel.sender.send(message);
     }
 }
 
@@ -125,7 +135,8 @@ mod tests {
             bind_addr: "127.0.0.1:0".to_string(),
             kafka_brokers: "127.0.0.1:1".to_string(),
             kafka_topic: "private.reports".to_string(),
-            symbols: SymbolSpecs::parse("BTC-USD:0.01:0.0001").expect("symbols"),
+            symbols: SymbolSpecs::parse("BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001")
+                .expect("symbols"),
             jwks_url: "http://127.0.0.1:1/.well-known/jwks.json".to_string(),
             jwt_issuer: "http://identity".to_string(),
             jwt_audience: "exchange".to_string(),
@@ -154,6 +165,7 @@ mod tests {
                     time_in_force: ProtoTimeInForce::Gtc as i32,
                 }),
             })),
+            report_index: 0,
         }
     }
 
@@ -174,9 +186,65 @@ mod tests {
 
         drop(alice_rx1);
         hub.unregister(&ParticipantId::new("alice"), 1);
-        hub.route_report(ack_report("alice"));
+        let mut next = ack_report("alice");
+        next.command_seq = 2;
+        next.event_id = "evt-test-2-0".to_string();
+        hub.route_report(next);
         assert!(alice_rx2.try_recv().is_ok());
         assert!(bob_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn drops_duplicate_and_stale_private_reports_per_symbol() {
+        let hub = Hub::new(&config());
+        let mut rx = hub.register(ParticipantId::new("alice"), 1);
+        let mut first = ack_report("alice");
+        first.command_seq = 5;
+        first.event_id = "evt-test-5-1".to_string();
+        first.report_index = 1;
+        hub.route_report(first.clone());
+        assert!(rx.try_recv().is_ok());
+
+        // Exact duplicate is dropped.
+        hub.route_report(first.clone());
+        assert!(rx.try_recv().is_err());
+
+        // Lower sequence / lower index on same symbol is dropped.
+        let mut stale = first.clone();
+        stale.command_seq = 4;
+        stale.event_id = "evt-test-4-9".to_string();
+        stale.report_index = 9;
+        hub.route_report(stale);
+        assert!(rx.try_recv().is_err());
+
+        // Next report advances and broadcasts.
+        let mut next = first.clone();
+        next.command_seq = 5;
+        next.event_id = "evt-test-5-2".to_string();
+        next.report_index = 2;
+        hub.route_report(next.clone());
+        assert!(rx.try_recv().is_ok());
+
+        // Same sequence with a lower report index is stale.
+        let mut stale_index = next.clone();
+        stale_index.event_id = "evt-test-5-lower".to_string();
+        stale_index.report_index = 1;
+        hub.route_report(stale_index);
+        assert!(rx.try_recv().is_err());
+
+        // Higher report index within the same sequence advances and broadcasts.
+        let mut next_index = next;
+        next_index.event_id = "evt-test-5-3".to_string();
+        next_index.report_index = 3;
+        hub.route_report(next_index);
+        assert!(rx.try_recv().is_ok());
+
+        // Same sequence/index on another symbol is independent.
+        let mut other_symbol = first;
+        other_symbol.symbol = "ETH-USD".to_string();
+        other_symbol.event_id = "evt-eth-5-1".to_string();
+        hub.route_report(other_symbol);
+        assert!(rx.try_recv().is_ok(), "other symbol has its own watermark");
     }
 
     #[test]
@@ -187,8 +255,11 @@ mod tests {
         hub.route_report(ack_report("bob"));
         assert!(rx.try_recv().is_err());
 
-        for _ in 0..5 {
-            hub.route_report(ack_report("alice"));
+        for seq in 1..=5 {
+            let mut report = ack_report("alice");
+            report.command_seq = seq;
+            report.event_id = format!("evt-test-{seq}-0");
+            hub.route_report(report);
         }
         assert!(matches!(
             rx.try_recv(),

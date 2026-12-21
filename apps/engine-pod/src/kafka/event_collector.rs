@@ -2,6 +2,7 @@
 //! and private participant reports, and contains the mapping helpers.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use exchange_domain::{OrderId, ParticipantId, Side, Symbol, TimeInForce};
 use exchange_proto::exchange::v1::{
@@ -229,7 +230,11 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                     })),
                 });
 
-                let fill_id = format!("fill-{}-{}", self.command_seq, *self.fill_index);
+                let symbol_key = symbol_id(self.symbol);
+                let fill_id = format!(
+                    "fill-{}-{}-{}",
+                    symbol_key, self.command_seq, *self.fill_index
+                );
                 *self.fill_index += 1;
                 let taker_id = OrderId::new(fill.taker.get());
                 let maker_id = OrderId::new(fill.maker.get());
@@ -357,14 +362,23 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
         let index = *self.report_index;
         *self.report_index += 1;
         self.private_reports.push(PrivateReportEnvelope {
-            event_id: format!("evt-{}-{index}", self.command_seq),
+            event_id: format!("evt-{}-{}-{index}", symbol_id(symbol), self.command_seq),
             command_seq: self.command_seq,
             ts_micros: self.ts,
             symbol: symbol.as_str().to_string(),
             participant: participant.as_str().to_string(),
             kind: Some(kind),
+            report_index: index,
         });
     }
+}
+
+fn symbol_id(symbol: &Symbol) -> String {
+    let mut encoded = String::with_capacity(symbol.as_str().len() * 2);
+    for byte in symbol.as_str().bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 fn next_public_offset(public_offset: &mut u64) -> u64 {
@@ -475,5 +489,49 @@ mod tests {
         }
         // Ack + 2048 fill reports (taker/maker) + 1024 maker done + taker done.
         assert_eq!(batch.private_reports.len(), 1 + 2048 + 1024 + 1);
+    }
+
+    #[test]
+    fn event_and_fill_ids_include_symbol_and_report_index() {
+        assert_ne!(
+            symbol_id(&Symbol::from("BTC-USD")),
+            symbol_id(&Symbol::from("ETH-USD"))
+        );
+        let mut btc_engine = MatchingSymbolEngine::new(Symbol::from("BTC-USD"));
+        let resting = order("rest", Side::Sell, 100, 1);
+        let (ack, _) = btc_engine.submit_collecting(&resting, 0);
+        assert!(matches!(ack, SubmitAck::Accepted { .. }));
+        let taker = Order {
+            symbol: Symbol::from("BTC-USD"),
+            request_id: RequestId::from("take"),
+            participant: ParticipantId::from("taker"),
+            side: Side::Buy,
+            price: 100,
+            quantity: 1,
+            time_in_force: TimeInForce::Ioc,
+        };
+        let mut projection = EventProjection::new(0, btc_engine.engine_sequence());
+        let (ack, events) = btc_engine.submit_collecting(&taker, 1);
+        let batch = projection
+            .project_submit(&btc_engine, &taker, 1, 2, &ack, events)
+            .expect("project");
+        assert_eq!(batch.private_reports[0].report_index, 0);
+        assert!(
+            batch.private_reports[0]
+                .event_id
+                .starts_with(&format!("evt-{}-1-0", symbol_id(&Symbol::from("BTC-USD"))))
+        );
+        let fill = batch
+            .private_reports
+            .iter()
+            .find_map(|report| match &report.kind {
+                Some(private_report_envelope::Kind::Fill(fill)) => Some(fill),
+                _ => None,
+            })
+            .expect("fill report");
+        assert!(
+            fill.fill_id
+                .starts_with(&format!("fill-{}-1-0", symbol_id(&Symbol::from("BTC-USD"))))
+        );
     }
 }

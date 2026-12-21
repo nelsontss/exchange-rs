@@ -49,7 +49,7 @@ apps/engine-pod/src/
     mod.rs                  KafkaConfig, WalPublisher, EventPublisher, KafkaWalSource,
                             KafkaRuntime, KafkaError
     wal_projector.rs        WalProjector struct: WAL frame shipping to engine.wal.commands
-    event_projector.rs      EventProjector best-effort publisher (bounded retries)
+    event_projector.rs      public/private EventProjector tasks (sequential per-record retries)
     event_collector.rs      EventProjection/EventCollector: engine events -> public/private reports
     rdkafka.rs              rdkafka producer/consumer adapters
 ```
@@ -73,7 +73,8 @@ Without `ENGINE_POD_KAFKA_BROKERS`, the pod runs local-only: matching, WAL and
 checkpoints still work; no Kafka projectors are spawned and checkpoint trimming
 does not wait for Kafka. With Kafka enabled, checkpoints and WAL trimming wait
 for the WAL Projector to acknowledge through the barrier; Event Projector
-publication is best-effort and does not gate checkpoints.
+publication (public and private paths) is best-effort and does not gate
+checkpoints.
 
 ## Startup and recovery
 
@@ -93,12 +94,14 @@ publication is best-effort and does not gate checkpoints.
 4. If the symbol WAL directory was **absent** (fresh node after node loss) and
    Kafka is configured, run Kafka fallback recovery (below). Otherwise replay
    the local WAL tail `> N` through the authoritative `SymbolEngine`, collecting
-   projected events for the Event Projector on a best-effort basis.
+   projected events for the public/private Event Projectors on a best-effort
+   basis.
 5. Spawn, for the symbol:
    - one actor OS thread + bounded command mailbox,
    - the Snapshotter tokio task (checkpoint upload),
    - the async WAL Projector when Kafka is enabled,
-   - the async best-effort Event Projector when Kafka is enabled.
+   - the async best-effort public and private Event Projectors when Kafka is
+     enabled.
 
 `PodError` aggregates startup/recovery failures: `Wal(WalError)`,
 `Checkpoint(String)`, `Kafka(String)`, or `Config(String)`. Failures from a
@@ -135,9 +138,10 @@ gRPC SubmitOrder/CancelOrder
   before WAL append. Rejected engine commands are still sequenced/logged and
   replay deterministically to the same rejection.
 - `committed_seq` (atomic) + `Notify` wakes the WAL Projector after a command
-  is durable/applied. Projected events are offered to the Event Projector via a
-  bounded fire-and-forget channel; full/closed queue drops the batch. The actor
-  never awaits Kafka or network I/O.
+  is durable/applied. Projected events are offered to independent bounded
+  fire-and-forget public and private channels (each capacity 1024); a full or
+  closed channel drops only that path's records. The actor never awaits Kafka
+  or network I/O.
 - Background task completion is shared `ActorProgress` state plus a bounded(1)
   wake signal (no `ActorControl` message channel): Snapshotter writes
   checkpoint durable/failed, WAL Projector writes shipped seq/position or
@@ -228,6 +232,8 @@ identity.
   pauses checkpoints/trimming and grows WAL; matching continues.
 - `last_public_offset` in the checkpoint is the actor's generated public event
   offset through `last_seq`; event drops do not prevent checkpoint progress.
+  Event IDs are deterministic across replay: public events dedupe by
+  `(symbol, offset)`, private reports by globally unique `event_id`/`fill_id`.
 
 ## Kafka projections
 
@@ -251,15 +257,24 @@ per-symbol projector tasks.
 
 - Best-effort Kafka publisher only: no shadow `SymbolEngine`, no WAL reader,
   no checkpoint state and no actor feedback channel.
+- Two independent per-symbol tasks with separate bounded channels: the public
+  projector publishes `market.events` and the private projector publishes
+  `private.reports`, so failure or backlog on one path cannot block or drop the
+  other.
+- Each task publishes records sequentially for its symbol and retries only the
+  current record (never a whole multi-record batch after partial success) with
+  exponential backoff up to `MAX_PUBLISH_ATTEMPTS = 6`, dropping that record on
+  exhaustion.
 - The authoritative symbol actor uses `matching-engine-rs` 0.2 synchronous
   collection (`submit_collecting`/`cancel_collecting`, built on
   `submit_with_events`/`cancel_with_events`) during live apply and recovery
   replay. `EventProjection`/`EventCollector` build public/private envelopes
   inline from the command result, ordered engine events and authoritative order
   registry metadata.
-- Each command's projected `EventBatch` is offered fire-and-forget through a
-  bounded `mpsc` channel (capacity 1024). If the channel is full or closed, the
-  batch is dropped with a warning so the actor never blocks.
+- Each command's projected `EventBatch` is split and offered fire-and-forget to
+  the public/private bounded `mpsc` channels (capacity 1024 each). If a channel
+  is full or closed, only that path's records are dropped with a warning so the
+  actor never blocks.
 - `EventProjector` receives batches and publishes:
   - `SubmitAck::Accepted` -> private `Ack`; `Rejected` -> private `Reject`.
   - `CancelAck::Cancelled` -> private `CancelAck`; `Rejected` -> private `Reject`.
@@ -269,16 +284,22 @@ per-symbol projector tasks.
   - `LevelChanged` / `BboChanged` -> public deltas.
   - Public events carry a generated per-symbol `offset` (seeded from checkpoint
     `last_public_offset`), `command_seq`, `ts_micros`, symbol and public-only
-    payload. Private reports use deterministic `event_id =
-    evt-{command_seq}-{index}` keyed by `participant:symbol`.
-- Publication retries with exponential backoff up to `MAX_PUBLISH_ATTEMPTS = 6`
-  and drops the batch on exhaustion. Public/private publish failures may
-  duplicate on retry or drop events; consumers tolerate best-effort delivery.
+    payload. Private reports use globally unique deterministic `event_id =
+    evt-{symbol_hex}-{command_seq}-{report_index}` and `fill_id =
+    fill-{symbol_hex}-{command_seq}-{fill_index}`, keyed by
+    `participant:symbol`, with explicit monotonic `report_index` on the
+    envelope.
+- Public/private publish failures may duplicate a single record on retry or drop
+  records after exhausting attempts; consumers tolerate best-effort delivery
+  using deterministic identities.
 - Projection errors (event sequence gap, missing metadata) are logged and the
   affected batch is dropped; they never fail the actor or stop checkpoints.
 - Best-effort contract: Kafka outages may lose `market.events`/`private.reports`.
-  Public market data recovers via engine snapshots; private reports will become
-  persisted queryable resources in a future slice.
+  Public market data recovers via engine snapshots and dedupes repeated
+  records by `(symbol, offset)`; the private WS hub drops duplicate/stale
+  reports by per-`(participant, symbol)` monotonic `(command_seq, report_index)`
+  watermarks. Private consumers still dedupe by globally unique
+  `event_id`/`fill_id`; persisted queryable resources are a future slice.
 
 ## Node-loss fallback
 
@@ -295,14 +316,16 @@ configured:
      contiguous `N+1, N+2, …`, stop at the committed high watermark.
 3. Replay recovered records into the fresh engine (projecting recovered events
    best-effort), materialize them into a new local WAL segment and sync it, then
-   start the actor/Event Projector.
+   start the actor and public/private Event Projectors.
 4. Retention gaps, partition/topic mismatch, corrupt frames or Kafka
    unavailability on this node-loss path refuse startup rather than guess.
 
 RPO on node loss = commands after the last durable checkpoint/Kafka shipped
 position; local process crash with intact WAL loses no acked data. WAL records
 are at-least-once, so recovered tail commands may be duplicated with identical
-`symbol_seq`; event projections are best-effort and may be dropped.
+`symbol_seq`; recovered projections reuse the same deterministic public
+offsets and private event/fill IDs so consumers can dedupe duplicates. Event
+projections are best-effort and may still be dropped during Kafka outages.
 
 ## gRPC command surface
 

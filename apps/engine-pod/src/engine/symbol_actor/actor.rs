@@ -18,7 +18,7 @@ use crate::checkpoint::Checkpoint;
 use crate::engine::SymbolEngine;
 use crate::engine::clock::Clock;
 use crate::engine::snapshot::PublicBookSnapshot;
-use crate::kafka::{EventBatch, EventProjection};
+use crate::kafka::{EventBatch, EventProjection, EventSenders};
 use crate::wal::{LogStore, WalRecord};
 
 enum ActorEvent {
@@ -47,7 +47,7 @@ struct SymbolActor<E> {
     notify: Arc<Notify>,
     require_shipped: bool,
     recovered_events: EventBatch,
-    event_sender: Option<mpsc::Sender<EventBatch>>,
+    event_senders: Option<EventSenders>,
     checkpoint_in_flight: bool,
 }
 
@@ -186,19 +186,36 @@ impl<E: SymbolEngine> SymbolActor<E> {
         if batch.is_empty() {
             return;
         }
-        let Some(sender) = &self.event_sender else {
+        let Some(senders) = &self.event_senders else {
             return;
         };
-        match sender.try_send(batch) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(batch)) => {
-                tracing::warn!(
-                    public_events = batch.public_events.len(),
-                    private_reports = batch.private_reports.len(),
-                    "event projector queue full; dropping projected events"
-                );
+        let EventBatch {
+            public_events,
+            private_reports,
+        } = batch;
+        if !public_events.is_empty() {
+            match senders.public.try_send(public_events) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(events)) => {
+                    tracing::warn!(
+                        public_events = events.len(),
+                        "public event projector queue full; dropping projected events"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+        if !private_reports.is_empty() {
+            match senders.private.try_send(private_reports) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(reports)) => {
+                    tracing::warn!(
+                        private_reports = reports.len(),
+                        "private report projector queue full; dropping projected reports"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
     }
 

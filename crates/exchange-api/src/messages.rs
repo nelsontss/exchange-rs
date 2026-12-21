@@ -471,6 +471,7 @@ mod private_tests {
             symbol: "BTC-USD".to_string(),
             participant: "acct-7".to_string(),
             kind: Some(kind),
+            report_index: 0,
         }
     }
 
