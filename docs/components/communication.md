@@ -20,7 +20,7 @@ flowchart LR
     subgraph PODS["Engine pods — one writer per symbol"]
         A["Symbol actor<br/>bounded mailbox + WAL"]
         WP["WAL Projector"]
-        EP["Public + Private Projectors<br/>public best-effort; private reads per-symbol spool"]
+        EP["Public + Private Projectors<br/>reliable per-symbol spools"]
     end
 
     subgraph BUS["Kafka — projection and recovery backbone"]
@@ -44,8 +44,7 @@ flowchart LR
     PMD -->|"live-only reports"| C
     A -.->|"committed frames"| WP --> WC
     WC -.->|"node-loss fallback only"| A
-    A -.->|"public events (bounded channel)"| EP
-    A -.->|"private frames (ephemeral disk spool)"| EP
+    A -.->|"public/private frames (ephemeral disk spools)"| EP
     EP -.-> EV
     EP -.-> PR
     EV --> MD --> C
@@ -123,13 +122,12 @@ Backpressure propagates differently on each plane:
   mailbox space, so a hot symbol cannot stall the RPC stream or other symbols.
 - **Actor isolation:** the actor performs only local WAL append/fsync/apply,
   then replies. It never awaits network, Kafka or object-store I/O.
-- **Projection plane (pod → Kafka):** the per-symbol WAL Projector and
-  Private Projector retry indefinitely and pause checkpoints/WAL trimming on
-  failure (WAL and the private spool grow) while matching continues. The
-  private path hands actor-projected frames to disk without blocking on Kafka;
-  the public Event Projector is best-effort through a bounded fire-and-forget
-  channel, retries with backoff up to a bounded attempt limit, and drops on
-  exhaustion.
+- **Projection plane (pod → Kafka):** the per-symbol WAL, Public and Private
+  Projectors retry indefinitely and pause checkpoints/WAL trimming on failure
+  (WAL and the corresponding spools grow) while matching continues. Public and
+  private paths hand actor-projected frames to local disk spools without
+  blocking on Kafka; each projector publishes sequentially and retries the
+  current record forever until acknowledged.
 - **Client delivery (Kafka → edge):** private reports are consumed by
   `private-market-data` and routed only to authenticated connections for the
   report participant; slow public/private WebSocket consumers are disconnected
@@ -148,15 +146,14 @@ Backpressure propagates differently on each plane:
 - **Kafka ordering:** `market.events` and `engine.wal.commands` are keyed by
   `symbol`; `private.reports` is keyed by `participant:symbol`, ordering reports
   per participant and symbol. Producers use `acks=all` and idempotence. WAL
-  shipping and private report publication are at-least-once (dedupe by
-  `symbol_seq` / globally unique `event_id`/`fill_id`); public market events
-  are best-effort projections (bounded retries then drop), so consumers
-  tolerate offset gaps.
+  shipping, public market events and private report publication are
+  at-least-once (dedupe by `symbol_seq`, `(symbol, offset)`, and globally unique
+  `event_id`/`fill_id`).
 - **Derived identities:** private `event_id` and `fill_id` are deterministic
   and globally unique; retries/recovery may repeat private reports and clients
   dedupe by those IDs. Public `offset` is generated contiguously per symbol
-  (checkpointed as `last_public_offset`), but dropped best-effort public records
-  can leave gaps in the delivered Kafka stream.
+  (checkpointed as `last_public_offset`); retries/recovery can repeat offsets,
+  which `market-data` dedupes.
 - **Epoch fencing (future):** commands and produced records will carry the
   epoch the sender believes owns the symbol. A pod refuses stale epochs with a
   typed `StaleEpoch` rejection, and produce/fallback paths are fenced so an old
@@ -182,7 +179,7 @@ are ignored by clients.
 | --- | --- | --- |
 | Pod mailbox full | immediate `Overloaded` for that symbol | unaffected |
 | Pod down / WAL failure | gRPC `UNAVAILABLE`; client retries with same `request_id` | other pods continue; pod recovers from checkpoint + WAL/Kafka |
-| Kafka down/lag | matching/acks continue | WAL/private projectors retry; checkpoints/trimming pause; WAL and private spool grow; client streams lag |
+| Kafka down/lag | matching/acks continue | WAL/public/private projectors retry; checkpoints/trimming pause; WAL and spools grow; client streams lag |
 | Control plane unavailable | cached routing/config used | consumers unaffected |
 | Gateway/private-market-data crash | sessions reconnect; no authoritative state lost | private WS reconnects/auth and reconciles via REST |
 | Identity unavailable | new logins/refreshes fail; cached JWKS tokens verify offline | existing private sockets stay connected; reconnects fail closed if no cached keys |

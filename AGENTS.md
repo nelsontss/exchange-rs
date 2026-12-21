@@ -92,29 +92,28 @@ startup (missing local symbol WAL dir) recovery loads the checkpoint and
 replays Kafka records after its stored `{topic, partition, offset}` (or from
 sequence 1 when there is no checkpoint), materializing the tail into fresh
 local WAL. Kafka outages pause checkpoints/trimming and grow WAL and the
-per-symbol private spool; matching continues. The authoritative symbol actor
-applies committed commands with `matching-engine-rs` 0.2 synchronous event
-collection (`submit_collecting`/`cancel_collecting`) and projects public-safe
-events (Trade/LevelChanged/BboChanged, contiguous generated public offset) and
-per-participant private reports (Ack/Reject/CancelAck/Fill/Done, globally
-unique deterministic `event_id`/`fill_id`, explicit monotonic `report_index`)
-in-process during live apply and recovery replay. Public events go to a
-bounded fire-and-forget channel consumed by the best-effort public Event
-Projector (sequential per-record retries, bounded attempts then drop). Private
-reports are appended as one framed frame per command (empty frames included)
-to an ephemeral per-symbol disk spool under
-`<data_dir>/<symbol>/private-spool/`; the reliable Private Projector tails it
-sequentially, retries the current report forever until Kafka acks, and
-advances `private_shipped_seq` only after all reports for the command are
-acked (spool compacts when fully consumed). Checkpoints and WAL trimming wait
-for both WAL shipping and private acknowledgement (`shipped_seq >= last_seq`
-and `private_shipped_seq >= last_seq`); startup recreates the spool and
+per-symbol public/private spools; matching continues. The authoritative symbol
+actor applies committed commands with `matching-engine-rs` 0.2 synchronous
+event collection (`submit_collecting`/`cancel_collecting`) and projects
+public-safe events (Trade/LevelChanged/BboChanged, contiguous generated public
+offset) and per-participant private reports (Ack/Reject/CancelAck/Fill/Done,
+globally unique deterministic `event_id`/`fill_id`, explicit monotonic
+`report_index`) in-process during live apply and recovery replay. Public events
+and private reports are appended as one framed frame per command (empty frames
+included) to ephemeral per-symbol disk spools under
+`<data_dir>/<symbol>/public-spool/` and `<data_dir>/<symbol>/private-spool/`;
+the Public/Private Projectors tail them sequentially, retry the current record
+forever until Kafka acks, and advance `public_shipped_seq`/`private_shipped_seq`
+only after all records for the command are acked (spools compact when fully
+consumed). Checkpoints and WAL trimming wait for WAL, public and private
+acknowledgement (`shipped_seq >= last_seq`, `public_shipped_seq >= last_seq`
+and `private_shipped_seq >= last_seq`); startup recreates both spools and
 replays the WAL/Kafka tail per command from the checkpoint. Public consumers
 dedupe by `(symbol, offset)`; the private WS hub drops duplicate/stale reports
 using per-`(participant, symbol)` monotonic `(command_seq, report_index)`
 watermarks, and clients still dedupe by global `event_id`/`fill_id` across
-restarts. Recovery replay can duplicate private reports (at-least-once to
-Kafka); public event projection remains best-effort. Public snapshots are computed on demand by the actor at a command boundary
+restarts. Recovery replay can duplicate public events and private reports
+(at-least-once to Kafka). Public snapshots are computed on demand by the actor at a command boundary
 (authoritative `SymbolEngine` book + `latest_command_seq` + actor
 `public_offset`) and bundled into one `PublicBookSnapshot` response; snapshot
 requests go through a request/reply channel to the actor, which exclusively
@@ -142,15 +141,15 @@ blocks future token issuance while issued JWTs expire normally.
 `IDENTITY_SEED_CLIENTS` is dev/E2E-only and seeds clients without login.
 Signing keys persist in `IDENTITY_DATA_DIR` for dev or come from
 `IDENTITY_SIGNING_KEY`; non-dev must inject secrets.
-`market-data` is a public-only read service consuming best-effort
+`market-data` is a public-only read service consuming at-least-once
 `market.events`: it lazily seeds `orderbook-l2` books via engine-pod
 `MarketDataService.GetBookSnapshot` (authoritative `SymbolEngine` book + WAL
 `latest_command_seq` + actor `last_offset`) on `GET /v1/book/{symbol}`, serves
 cached snapshots from memory, and streams live-only public `delta`/`trade`
 WebSocket events on `/v1/ws/market` (dedupes repeated Kafka records by
-`(symbol, offset)`; unloaded symbols work; dropped events surface as offset
-gaps and re-seed on snapshot; no snapshot push/`after` replay; slow consumers
-close `1013`).
+`(symbol, offset)`; unloaded symbols work; live-only subscriptions may need
+snapshot resync after restart/gaps; no snapshot push/`after` replay; slow
+consumers close `1013`).
 `market-simulator` is an optional paper/demo client app that uses only OAuth
 client credentials and gateway REST/cancel plus private WS for fill tracking:
 venue bots quote Binance/Coinbase public best bid/ask as normal GTC orders

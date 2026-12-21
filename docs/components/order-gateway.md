@@ -121,9 +121,10 @@ temporary boundaries:
 
 Reports are a Kafka projection, not an RPC return stream:
 
-- Producer: the symbol actor projects private reports, appends one frame per
-  command to the ephemeral per-symbol spool, and the Private Projector
-  publishes `private.reports` at-least-once, keyed by `participant:symbol`,
+- Producer: the symbol actor projects public events and private reports,
+  appends one frame per command to the ephemeral per-symbol spools, and the
+  Public/Private Projectors publish `market.events`/`private.reports`
+  at-least-once, keyed by `symbol`/`participant:symbol`,
   with deterministic globally unique `event_id`/`fill_id` and ordering per
   participant/symbol. It retries the current report forever until Kafka acks
   and checkpoints/WAL trimming wait for private acknowledgement; retries or

@@ -6,10 +6,10 @@ Architecture and design rationale live in
 client-facing behavior is in [../../docs/api.md](../../docs/api.md).
 
 Status: implemented command handling, WAL, checkpoints, at-least-once WAL
-shipping, at-least-once private report publication with a per-symbol spool and
-checkpoint gate, best-effort public market-event projection and WAL-fallback
-recovery; private order history/REST queries live in `private-market-data`;
-epoch fencing is future work. For the local Kafka/S3 dev stack and direct gRPC
+shipping, at-least-once public event and private report publication with
+per-symbol spools and checkpoint gates, and WAL-fallback recovery; private
+order history/REST queries live in `private-market-data`; epoch fencing is
+future work. For the local Kafka/S3 dev stack and direct gRPC
 interaction, see [../../docs/local-dev.md](../../docs/local-dev.md); local pod
 env defaults live in [`dev.env`](dev.env).
 
@@ -50,8 +50,9 @@ apps/engine-pod/src/
     mod.rs                  KafkaConfig, WalPublisher, EventPublisher, KafkaWalSource,
                             KafkaRuntime, KafkaError
     wal_projector.rs        WalProjector: WAL frame shipping to engine.wal.commands
-    event_projector.rs      public EventProjector: best-effort bounded-retry publishing
-    private_spool.rs        ephemeral per-symbol disk spool for private report frames
+    event_spool.rs          generic ephemeral per-symbol disk spool for projected frames
+    projector_common.rs     shared retry backoff helper
+    public_projector.rs     reliable PublicProjector: spool -> market.events forever retry
     private_projector.rs    reliable PrivateProjector: spool -> private.reports forever retry
     event_collector.rs      EventProjection/EventCollector: engine events -> public/private reports
     rdkafka.rs              rdkafka producer/consumer adapters
@@ -73,11 +74,10 @@ apps/engine-pod/src/
 | `ENGINE_POD_KAFKA_PRIVATE_TOPIC` | `private.reports` | private per-participant reports topic |
 
 Without `ENGINE_POD_KAFKA_BROKERS`, the pod runs local-only: matching, WAL and
-checkpoints still work; no Kafka projectors or private spool are created and
+checkpoints still work; no Kafka projectors or spools are created and
 checkpoint trimming does not wait for Kafka. With Kafka enabled, checkpoints
-and WAL trimming wait for both the WAL Projector and Private Projector to
-acknowledge through the barrier; public Event Projector publication is
-best-effort and does not gate checkpoints.
+and WAL trimming wait for the WAL, Public and Private Projectors to acknowledge
+through the barrier.
 
 ## Startup and recovery
 
@@ -94,20 +94,21 @@ best-effort and does not gate checkpoints.
    - Records with `symbol_seq <= N` are filtered as checkpoint-covered.
    - A torn final frame is truncated; corruption before the tail or sequence
      gaps refuse startup for that symbol.
-4. When Kafka is configured, clear/recreate the ephemeral private spool under
+4. When Kafka is configured, clear/recreate ephemeral public and private
+   spools under `<data_dir>/<encoded-symbol>/public-spool/` and
    `<data_dir>/<encoded-symbol>/private-spool/`. If the symbol WAL directory
    was **absent** (fresh node after node loss), run Kafka fallback recovery
    (below). Otherwise replay the local WAL tail `> N` through the authoritative
-   `SymbolEngine`, collecting recovered public events for the best-effort
-   public projector and appending one private frame per recovered command to
-   the fresh spool (empty frames included).
+   `SymbolEngine`, appending one public frame and one private frame per
+   recovered command to the fresh spools (empty frames included).
 5. Spawn, for the symbol:
    - one actor OS thread + bounded command mailbox,
    - the Snapshotter tokio task (checkpoint upload),
    - the async WAL Projector when Kafka is enabled,
-   - the async best-effort public Event Projector when Kafka is enabled,
-   - the reliable Private Projector reading the fresh spool when Kafka is
-     enabled, with `private_shipped_seq` initialized to `N`.
+   - the reliable Public Projector reading the fresh public spool when Kafka is
+     enabled, with `public_shipped_seq` initialized to `N`,
+   - the reliable Private Projector reading the fresh private spool when Kafka
+     is enabled, with `private_shipped_seq` initialized to `N`.
 
 `PodError` aggregates startup/recovery failures: `Wal(WalError)`,
 `Checkpoint(String)`, `Kafka(String)`, `Spool(String)`, or `Config(String)`.
@@ -128,8 +129,8 @@ gRPC SubmitOrder/CancelOrder
                                   WAL append + fsync
                                   apply via collecting SymbolEngine
                                   project events
+                                  append public + private spool frames
                                   reply to oneshot
-                                  fire-and-forget EventBatch
                                   publish committed_seq + Notify
                                   maybe rotate WAL / emit checkpoint
 ```
@@ -145,16 +146,14 @@ gRPC SubmitOrder/CancelOrder
   before WAL append. Rejected engine commands are still sequenced/logged and
   replay deterministically to the same rejection.
 - `committed_seq` (atomic) + `Notify` wakes the WAL Projector after a command
-  is durable/applied. Public events are offered to a bounded fire-and-forget
-  channel (capacity 1024); a full or closed channel drops public events. The
-  actor appends one private frame per command to the per-symbol spool and
-  notifies the Private Projector. The actor never awaits Kafka or network I/O.
+  is durable/applied. The actor appends one public frame and one private frame
+  per command to the per-symbol spools and notifies the projectors. The actor
+  never awaits Kafka or network I/O.
 - Background task completion is shared `ActorProgress` state plus a bounded(1)
   wake signal (no `ActorControl` message channel): Snapshotter writes
   checkpoint durable/failed, WAL Projector writes shipped seq/position or
-  failure, Private Projector writes private shipped seq or failure; the actor
-  polls on wake. Public Event Projector publication is best-effort and never
-  acks to the actor.
+  failure, Public/Private Projectors write public/private shipped seq or
+  failure; the actor polls on wake.
 - `MatchingSymbolEngine` implements the `SymbolEngine` trait and keeps the matching `Engine<i64,u64>` plus an order registry
   (`order_id -> participant, request_id, symbol, side, price, quantity, TIF`).
   Accepted orders (including terminal ones) remain in the registry for
@@ -221,8 +220,10 @@ identity.
 - Trigger gate in the actor (Kafka enabled):
   - command interval reached since `last_checkpoint_seq`,
   - WAL projector acknowledged through `last_seq`,
-  - private projector acknowledged through `last_seq` (all private reports
-    for commands `<= last_seq` acked by Kafka),
+  - public projector acknowledged through `last_seq` (all public events for
+    commands `<= last_seq` acked by Kafka),
+  - private projector acknowledged through `last_seq` (all private reports for
+    commands `<= last_seq` acked by Kafka),
   - no checkpoint upload in flight.
 - At the barrier:
   1. Actor captures the immutable `Checkpoint` state (engine checkpoint +
@@ -236,16 +237,15 @@ identity.
      trim failure fail-stops the symbol.
 - Checkpoint failure or successful-then-trim failure fail-stops that symbol;
   old checkpoint + all WAL segments remain recoverable.
-- Checkpoints only occur after WAL shipping and private publication have acked
-  through the barrier, so trimming always preserves commands needed for
-  node-loss fallback and for replaying unacked private reports. Kafka WAL or
-  private lag pauses checkpoints/trimming and grows WAL and the private spool;
-  matching continues. Public best-effort event publication does not gate
-  checkpoints.
+- Checkpoints only occur after WAL shipping and public/private publication
+  have acked through the barrier, so trimming always preserves commands needed
+  for node-loss fallback and for replaying unacked events/reports. Kafka WAL,
+  public or private lag pauses checkpoints/trimming and grows WAL and the
+  corresponding spools; matching continues.
 - `last_public_offset` in the checkpoint is the actor's generated public event
-  offset through `last_seq`; public event drops do not prevent checkpoint
-  progress. Event IDs are deterministic across replay: public events dedupe by
-  `(symbol, offset)`, private reports by globally unique `event_id`/`fill_id`.
+  offset through `last_seq`. Event IDs are deterministic across replay: public
+  events dedupe by `(symbol, offset)`, private reports by globally unique
+  `event_id`/`fill_id`.
 
 ## Kafka projections
 
@@ -265,25 +265,15 @@ per-symbol projector tasks.
   fallback recovery.
 - Fatal projector errors (WAL read/lag) record WAL-projector failure in `ActorProgress`; the actor fail-stops that symbol.
 
-### Public Event Projector (`kafka/event_projector.rs`)
+### Projection mapping
 
-- Best-effort Kafka publisher for `market.events` only: no shadow
-  `SymbolEngine`, no WAL reader, no checkpoint state and no actor feedback
-  channel.
-- Each command's public events are offered fire-and-forget through a bounded
-  `mpsc` channel (capacity 1024). If the channel is full or closed, those
-  public events are dropped with a warning so the actor never blocks.
-- The public projector publishes records sequentially for its symbol and
-  retries only the current record (never a whole multi-record batch after
-  partial success) with exponential backoff up to
-  `MAX_PUBLISH_ATTEMPTS = 6`, dropping that record on exhaustion.
 - The authoritative symbol actor uses `matching-engine-rs` 0.2 synchronous
   collection (`submit_collecting`/`cancel_collecting`, built on
   `submit_with_events`/`cancel_with_events`) during live apply and recovery
   replay. `EventProjection`/`EventCollector` build public/private envelopes
   inline from the command result, ordered engine events and authoritative order
   registry metadata.
-- Projection mapping (public and private paths):
+- Mapping:
   - `SubmitAck::Accepted` -> private `Ack`; `Rejected` -> private `Reject`.
   - `CancelAck::Cancelled` -> private `CancelAck`; `Rejected` -> private `Reject`.
   - `Fill` -> public `Trade` + taker+maker private `Fill` reports (deterministic
@@ -297,45 +287,38 @@ per-symbol projector tasks.
     fill-{symbol_hex}-{command_seq}-{fill_index}`, keyed by
     `participant:symbol`, with explicit monotonic `report_index` on the
     envelope.
-- Public publish failures may duplicate a single record on retry or drop
-  records after exhausting attempts; consumers tolerate best-effort delivery
-  using deterministic identities.
-- Projection errors (event sequence gap, missing metadata) are logged and the
-  affected command's projected events are dropped; they never fail the actor.
-  The private spool still appends an empty frame for the command so progress
-  can advance.
-- Public best-effort contract: Kafka outages may lose `market.events`. Public
-  market data recovers via engine snapshots and dedupes repeated records by
-  `(symbol, offset)`.
+- Projection errors (event sequence gap, missing metadata) are logged; the
+  affected command appends empty frames to both spools so progress can advance;
+  they never fail the actor.
 
-### Private Spool and Projector (`kafka/private_spool.rs`, `kafka/private_projector.rs`)
+### Public/Private Spools and Projectors (`kafka/event_spool.rs`, `kafka/public_projector.rs`, `kafka/private_projector.rs`)
 
-- The actor appends one length/CRC-framed private spool frame per command
-  containing `command_seq` and the command's private reports (empty frames
-  included when there are no reports or projection failed). Writes are local
-  sequential appends without fsync; WAL + checkpoint replay is the durability
-  boundary. A spool append failure fail-stops the symbol.
-- The spool is ephemeral under
-  `<data_dir>/<encoded-symbol>/private-spool/private.spool`, cleared/recreated
-  at startup and compacted back to offset zero once fully consumed. It bridges
-  the actor and Kafka without blocking the actor on network I/O and without a
-  bounded drop point.
-- `PrivateProjector` tails the spool sequentially, publishes one report at a
-  time, and retries the current report forever with exponential backoff on
-  Kafka failure. After all reports in a frame are acknowledged it marks the
-  frame consumed, advances `private_shipped_seq` in `ActorProgress`, and wakes
-  the actor. A fatal spool read/ack error records a private failure so the
-  actor fail-stops that symbol.
-- At-least-once contract: Kafka retries/recovery/restarts can repeat private
-  reports; deterministic globally unique `event_id`/`fill_id` let consumers
-  dedupe. Checkpoints and WAL trimming require both `wal_shipped_seq` and
-  `private_shipped_seq` through `last_seq`, so Kafka outages grow WAL and the
-  spool instead of dropping private reports. The private WS hub drops
-  duplicate/stale live reports by per-`(participant, symbol)` monotonic
-  `(command_seq, report_index)` watermarks; private consumers still dedupe by
-  `event_id`/`fill_id`; order history is projected into PostgreSQL by
-  `private-market-data` for REST reconciliation, while fills history remains
-  future work.
+- Both paths use the generic ephemeral spool: one frame per command containing
+  `command_seq` and either public `MarketEventEnvelope` items or private
+  `PrivateReportEnvelope` reports (empty frames included for zero-item commands
+  or projection errors). Writes are local sequential appends without fsync; WAL
+  + checkpoint replay is the durability boundary. A spool append failure
+  fail-stops the symbol.
+- Spools live under `<data_dir>/<encoded-symbol>/public-spool/events.spool`
+  and `<data_dir>/<encoded-symbol>/private-spool/events.spool`, cleared/recreated
+  at startup and compacted back to offset zero once fully consumed.
+- `PublicProjector` and `PrivateProjector` tail their spools sequentially,
+  publish one record at a time, and retry the current record forever with
+  exponential backoff on Kafka failure. After all items in a frame are
+  acknowledged they mark the frame consumed, advance `public_shipped_seq` or
+  `private_shipped_seq` in `ActorProgress`, and wake the actor. A fatal spool
+  read/ack error records a public/private failure so the actor fail-stops that
+  symbol.
+- At-least-once contract: Kafka retries/recovery/restarts can repeat public
+  events or private reports; deterministic public offsets and globally unique
+  `event_id`/`fill_id` let consumers dedupe. Checkpoints and WAL trimming
+  require `wal_shipped_seq`, `public_shipped_seq`, and `private_shipped_seq`
+  through `last_seq`, so Kafka outages grow WAL and spools instead of dropping
+  unacknowledged records. The private WS hub drops duplicate/stale live reports
+  by per-`(participant, symbol)` monotonic `(command_seq, report_index)`
+  watermarks; private consumers still dedupe by `event_id`/`fill_id`; public
+  `market-data` dedupes by `(symbol, offset)` and order history is projected
+  into PostgreSQL by `private-market-data`; fills history remains future work.
 
 ## Node-loss fallback
 
@@ -350,22 +333,21 @@ configured:
      earliest (base sequence 0);
    - filter by symbol key, decode WAL frames, skip duplicates `<= N`, require
      contiguous `N+1, N+2, …`, stop at the committed high watermark.
-3. Replay recovered records into the fresh engine, rebuilding the fresh
-   private spool with one frame per recovered command and collecting public
-   events for the best-effort public projector, materialize them into a new
-   local WAL segment and sync it, then start the actor, public Event Projector
-   and Private Projector from recovered sequence with `private_shipped_seq = N`.
+3. Replay recovered records into the fresh engine, rebuilding both fresh
+   spools with one frame per recovered command, materialize them into a new
+   local WAL segment and sync it, then start the actor, Public Projector and
+   Private Projector from recovered sequence with `public_shipped_seq = N` and
+   `private_shipped_seq = N`.
 4. Retention gaps, partition/topic mismatch, corrupt frames or Kafka
    unavailability on this node-loss path refuse startup rather than guess.
 
 RPO on node loss = commands after the last durable checkpoint/Kafka shipped
 position; local process crash with intact WAL loses no acked data. WAL records
 are at-least-once, so recovered tail commands may be duplicated with identical
-`symbol_seq`; recovered projections reuse the same deterministic public
-offsets and private event/fill IDs so consumers can dedupe duplicates. Private
-projection is at-least-once to Kafka through spool retry and checkpoint gating;
-public event projection remains best-effort and may still be dropped during
-Kafka outages.
+`symbol_seq`; recovered projections reuse the same deterministic public offsets
+and private event/fill IDs so consumers can dedupe duplicates. Public and
+private projection are at-least-once to Kafka through spool retry and
+checkpoint gating.
 
 ## gRPC command surface
 
@@ -396,8 +378,8 @@ L2 snapshot plus `latest_command_seq` and `last_offset`:
 - `SymbolActorHandle` sends a snapshot request/reply message to the actor; the
   actor exclusively owns the engine and event projection (no engine mutex) and
   at a command boundary between commands bundles the authoritative book snapshot
-  and public offset on demand. Snapshots may be ahead of best-effort Kafka
-  publication but reflect a coherent command boundary.
+  and public offset on demand. Snapshots may be ahead of Kafka publication while
+  projection lags, but reflect a coherent command boundary.
 - Snapshot gRPC is for lazy market-data seeding/recovery only; it does not add
   public load to the matching path per client request.
 - Unknown symbol returns gRPC `NOT_FOUND`; stopped/unavailable snapshot returns
@@ -410,7 +392,7 @@ L2 snapshot plus `latest_command_seq` and `last_offset`:
   store/config failures.
 - `KafkaError` — Kafka producer/consumer/broker/retention/fallback record
   failures.
-- `SpoolError` — private spool I/O, framing/CRC corruption or sequence gaps.
+- `SpoolError` — public/private spool I/O, framing/CRC corruption or sequence gaps.
 - `ProjectionError` — event projection failures (event sequence gap, missing
   order metadata); logged and batch-dropped, never written to WAL.
 - `PodError` — public pod-open error aggregating Wal/Checkpoint/Kafka/Spool/
@@ -426,6 +408,5 @@ L2 snapshot plus `latest_command_seq` and `last_offset`:
   retention/checkpoint config tuning.
 - Optional fills history persistence in `private-market-data` if clients later
   need per-fill REST reconciliation.
-- Public event publish retry limits/queue capacity and private spool retention
-  settings can become configurable if outage tolerances differ from the
-  built-in constants.
+- Public/private spool retention settings can become configurable if outage
+  tolerances differ from the built-in constants.

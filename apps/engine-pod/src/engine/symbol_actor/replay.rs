@@ -1,15 +1,16 @@
 //! WAL replay helper used during symbol startup recovery.
 
 use crate::engine::SymbolEngine;
-use crate::kafka::{EventBatch, EventProjection, PrivateSpoolWriter, SpoolError};
+use crate::kafka::{EventProjection, EventSpoolWriter, SpoolError};
 use crate::wal::{WalCommand, WalError, WalRecord};
+use exchange_proto::exchange::v1::{MarketEventEnvelope, PrivateReportEnvelope};
 
 /// Failure while replaying recovered WAL records.
 #[derive(Debug)]
 pub(crate) enum ReplayError {
     /// WAL/sequence failure.
     Wal(WalError),
-    /// Private spool append failure.
+    /// Public/private spool append failure.
     Spool(SpoolError),
 }
 
@@ -38,18 +39,17 @@ impl From<SpoolError> for ReplayError {
 
 /// Replays recovered WAL records into an engine starting after `base_seq`.
 ///
-/// Public events are appended to `recovered_events`; private reports are
-/// written as per-command frames to the spool when configured. Every recovered
-/// command appends a spool frame, including empty frames for commands with no
-/// private reports or projection errors, so private shipped progress can
-/// advance contiguously.
+/// Public events and private reports are written as per-command frames to the
+/// configured spools. Every recovered command appends a frame to each spool,
+/// including empty frames for commands with no items or projection errors, so
+/// public/private shipped progress can advance contiguously.
 pub(crate) fn replay_records<E: SymbolEngine>(
     engine: &mut E,
     records: &[WalRecord],
     base_seq: u64,
     event_projection: &mut EventProjection,
-    recovered_events: &mut EventBatch,
-    private_spool: Option<&PrivateSpoolWriter>,
+    public_spool: Option<&EventSpoolWriter<MarketEventEnvelope>>,
+    private_spool: Option<&EventSpoolWriter<PrivateReportEnvelope>>,
 ) -> Result<u64, ReplayError> {
     let mut last_seq = base_seq;
     for record in records {
@@ -89,7 +89,9 @@ pub(crate) fn replay_records<E: SymbolEngine>(
         };
         match projected_command {
             Ok(batch) => {
-                recovered_events.public_events.extend(batch.public_events);
+                if let Some(spool) = public_spool {
+                    spool.append(record.symbol_seq, &batch.public_events)?;
+                }
                 if let Some(spool) = private_spool {
                     spool.append(record.symbol_seq, &batch.private_reports)?;
                 }
@@ -98,8 +100,11 @@ pub(crate) fn replay_records<E: SymbolEngine>(
                 tracing::warn!(
                     command_seq = record.symbol_seq,
                     error = %error,
-                    "failed projecting recovered command events; dropping private reports"
+                    "failed projecting recovered command events; appending empty spool frames"
                 );
+                if let Some(spool) = public_spool {
+                    spool.append(record.symbol_seq, &[])?;
+                }
                 if let Some(spool) = private_spool {
                     spool.append(record.symbol_seq, &[])?;
                 }

@@ -13,7 +13,7 @@ use crate::engine::MatchingSymbolEngine;
 use crate::engine::clock::SystemClock;
 use crate::engine::order::{CancelAck, CancelRequest, Order, SubmitAck};
 use crate::engine::symbol_engine::{SymbolCheckpoint, SymbolEngine};
-use crate::kafka::{EventBatch, EventProjection};
+use crate::kafka::EventProjection;
 use crate::wal::{LogStore, WalError, WalRecord};
 
 fn order(request_id: &str) -> Order {
@@ -144,7 +144,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -188,7 +188,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -254,7 +254,7 @@ async fn queued_commands_each_append_and_sync_their_own_record() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -347,7 +347,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -448,7 +448,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -522,7 +522,7 @@ async fn queued_commands_fail_without_acking_on_wal_sync_failure() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );

@@ -21,10 +21,11 @@ use crate::checkpoint::{
     decode_checkpoint, object_store_from_url,
 };
 use crate::kafka::{
-    EventBatch, EventProjection, EventPublisher, KafkaConfig, KafkaError, KafkaRuntime,
-    PrivateSpool, PrivateSpoolWriter, SpoolError, WalPublisher, WalReader,
+    EventProjection, EventPublisher, EventSpool, EventSpoolWriter, KafkaConfig, KafkaError,
+    KafkaRuntime, SpoolError, WalPublisher, WalReader,
 };
 use crate::wal::{FileSegmentLog, LogStore, WalError, WalRecord};
+use exchange_proto::exchange::v1::{MarketEventEnvelope, PrivateReportEnvelope};
 
 /// Default number of commands a symbol actor may have queued.
 pub const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
@@ -327,8 +328,8 @@ impl Pod {
                 startup.shipped_seq,
                 startup.shipped_position,
                 startup.event_projection,
-                startup.recovered_events,
                 startup.event_publisher,
+                startup.public_spool,
                 startup.private_spool,
             );
             let previous = handles.insert(symbol.clone(), handle);
@@ -421,9 +422,9 @@ struct SymbolStartup<E> {
     shipped_seq: u64,
     shipped_position: Option<KafkaPosition>,
     event_projection: EventProjection,
-    recovered_events: EventBatch,
     event_publisher: Option<Arc<dyn EventPublisher>>,
-    private_spool: Option<PrivateSpool>,
+    public_spool: Option<EventSpool<MarketEventEnvelope>>,
+    private_spool: Option<EventSpool<PrivateReportEnvelope>>,
 }
 
 async fn start_symbol<E, F, G, H>(
@@ -451,13 +452,18 @@ where
         restore_engine(symbol, checkpoint, engine_factory)?;
     let mut event_projection =
         EventProjection::new(checkpoint_public_offset, engine.engine_sequence());
-    let mut recovered_events = EventBatch::default();
-    let private_spool = match kafka {
-        Some(runtime) => Some(PrivateSpool::create(
-            runtime.private_spool_dir(symbol),
-            base_seq,
-        )?),
-        None => None,
+    let (public_spool, private_spool) = match kafka {
+        Some(runtime) => (
+            Some(EventSpool::<MarketEventEnvelope>::create(
+                runtime.public_spool_dir(symbol),
+                base_seq,
+            )?),
+            Some(EventSpool::<PrivateReportEnvelope>::create(
+                runtime.private_spool_dir(symbol),
+                base_seq,
+            )?),
+        ),
+        None => (None, None),
     };
     let (mut store, local_records, wal_missing) = log_factory(symbol, base_seq)?;
 
@@ -471,8 +477,8 @@ where
                 &mut engine,
                 &mut store,
                 &mut event_projection,
-                &mut recovered_events,
-                private_spool.as_ref().map(PrivateSpool::writer),
+                public_spool.as_ref().map(|spool| spool.writer()),
+                private_spool.as_ref().map(|spool| spool.writer()),
             )
             .await?;
             (last, last, position.or_else(|| checkpoint_position.clone()))
@@ -482,8 +488,8 @@ where
                 &local_records,
                 base_seq,
                 &mut event_projection,
-                &mut recovered_events,
-                private_spool.as_ref().map(PrivateSpool::writer),
+                public_spool.as_ref().map(|spool| spool.writer()),
+                private_spool.as_ref().map(|spool| spool.writer()),
             )?;
             (last, base_seq, checkpoint_position.clone())
         }
@@ -493,8 +499,8 @@ where
             &local_records,
             base_seq,
             &mut event_projection,
-            &mut recovered_events,
-            private_spool.as_ref().map(PrivateSpool::writer),
+            public_spool.as_ref().map(|spool| spool.writer()),
+            private_spool.as_ref().map(|spool| spool.writer()),
         )?;
         (last, base_seq, checkpoint_position.clone())
     };
@@ -513,8 +519,8 @@ where
         shipped_seq,
         shipped_position,
         event_projection,
-        recovered_events,
         event_publisher,
+        public_spool,
         private_spool,
     })
 }
@@ -555,8 +561,8 @@ async fn recover_from_kafka<E: SymbolEngine>(
     engine: &mut E,
     store: &mut Box<dyn LogStore>,
     event_projection: &mut EventProjection,
-    recovered_events: &mut EventBatch,
-    private_spool: Option<&PrivateSpoolWriter>,
+    public_spool: Option<&EventSpoolWriter<MarketEventEnvelope>>,
+    private_spool: Option<&EventSpoolWriter<PrivateReportEnvelope>>,
 ) -> Result<(u64, Option<KafkaPosition>), PodError> {
     let recovered = runtime
         .source
@@ -573,7 +579,7 @@ async fn recover_from_kafka<E: SymbolEngine>(
         &recovered.records,
         base_seq,
         event_projection,
-        recovered_events,
+        public_spool,
         private_spool,
     )?;
     store.append(&recovered.records)?;

@@ -7,8 +7,8 @@ use tokio::time::{sleep, timeout};
 
 use super::test_support::FakeKafka;
 use super::{
-    EventBatch, EventProjection, FileWalReader, KafkaConfig, KafkaError, KafkaWalSource,
-    RdKafkaWalPublisher, RdKafkaWalSource, WalPublisher,
+    EventProjection, FileWalReader, KafkaConfig, KafkaError, KafkaWalSource, RdKafkaWalPublisher,
+    RdKafkaWalSource, WalPublisher,
 };
 use crate::checkpoint::{CheckpointError, CheckpointStore, decode_checkpoint};
 use crate::engine::MatchingSymbolEngine;
@@ -176,7 +176,7 @@ async fn blocked_publish_does_not_block_actor_and_ships_in_sequence() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -252,7 +252,7 @@ async fn projector_retries_failed_publish_from_same_sequence() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );
@@ -316,7 +316,7 @@ async fn checkpoint_waits_for_projection_and_records_kafka_position() {
         0,
         None,
         EventProjection::new(0, 0),
-        EventBatch::default(),
+        None,
         None,
         None,
     );

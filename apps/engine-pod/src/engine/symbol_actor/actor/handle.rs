@@ -20,10 +20,11 @@ use crate::engine::clock::Clock;
 use crate::engine::order::{CancelAck, CancelRequest, CommandError, Order, SubmitAck};
 use crate::engine::snapshot::{BookSnapshotError, PublicBookSnapshot};
 use crate::kafka::{
-    EventBatch, EventProjection, EventProjector, EventPublisher, PrivateProjector, PrivateSpool,
-    WalProjector, WalPublisher, WalReader,
+    EventProjection, EventPublisher, EventSpool, PrivateProjector, PublicProjector, WalProjector,
+    WalPublisher, WalReader,
 };
 use crate::wal::LogStore;
+use exchange_proto::exchange::v1::{MarketEventEnvelope, PrivateReportEnvelope};
 
 /// A handle for sending commands to one symbol actor.
 pub(crate) struct SymbolActorHandle {
@@ -33,7 +34,7 @@ pub(crate) struct SymbolActorHandle {
     _thread: Option<JoinHandle<()>>,
     _snapshotter: Option<tokio::task::JoinHandle<()>>,
     _projector: Option<tokio::task::JoinHandle<()>>,
-    _event_projector_task: Option<tokio::task::JoinHandle<()>>,
+    _public_projector_task: Option<tokio::task::JoinHandle<()>>,
     _private_projector_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -54,9 +55,9 @@ impl SymbolActorHandle {
         shipped_seq: u64,
         shipped_position: Option<KafkaPosition>,
         event_projection: EventProjection,
-        recovered_events: EventBatch,
         event_publisher: Option<Arc<dyn EventPublisher>>,
-        private_spool: Option<PrivateSpool>,
+        public_spool: Option<EventSpool<MarketEventEnvelope>>,
+        private_spool: Option<EventSpool<PrivateReportEnvelope>>,
     ) -> Self {
         assert!(mailbox_capacity > 0, "mailbox capacity must be positive");
         assert!(
@@ -65,8 +66,12 @@ impl SymbolActorHandle {
         );
 
         let (jobs_tx, jobs_rx) = mpsc::channel::<Checkpoint>(1);
-        let (progress, progress_wake) =
-            ActorProgress::new(shipped_seq, shipped_position, last_checkpoint_seq);
+        let (progress, progress_wake) = ActorProgress::new(
+            shipped_seq,
+            shipped_position,
+            last_checkpoint_seq,
+            last_checkpoint_seq,
+        );
         let snapshotter = tokio::runtime::Handle::current().spawn(run_snapshotter(
             jobs_rx,
             checkpoint_store,
@@ -89,13 +94,28 @@ impl SymbolActorHandle {
         };
         let require_shipped = projector_task.is_some();
 
-        let (event_projector_task, event_sender) = match event_publisher.as_ref() {
-            Some(publisher) => {
-                let (task, sender) = EventProjector::spawn(symbol.clone(), publisher.clone());
-                (Some(task), Some(sender))
+        let (public_spool_writer, public_spool_reader) = match public_spool {
+            Some(spool) => {
+                let (writer, reader) = spool.into_parts();
+                (Some(writer), Some(reader))
             }
             None => (None, None),
         };
+        let public_projector_task = match (public_spool_reader, event_publisher.as_ref()) {
+            (Some(reader), Some(publisher)) => Some(PublicProjector::spawn(
+                symbol.clone(),
+                reader,
+                publisher.clone(),
+                progress.clone(),
+            )),
+            _ => None,
+        };
+        let require_public_shipped = public_projector_task.is_some();
+        debug_assert_eq!(
+            public_spool_writer.is_some(),
+            require_public_shipped,
+            "public spool and public projector must be configured together"
+        );
         let (private_spool_writer, private_spool_reader) = match private_spool {
             Some(spool) => {
                 let (writer, reader) = spool.into_parts();
@@ -145,8 +165,8 @@ impl SymbolActorHandle {
                     notify,
                     require_shipped,
                     require_private_shipped,
-                    recovered_events,
-                    event_sender,
+                    require_public_shipped,
+                    public_spool: public_spool_writer,
                     private_spool: private_spool_writer,
                     checkpoint_in_flight: false,
                 }
@@ -160,7 +180,7 @@ impl SymbolActorHandle {
             _thread: Some(thread),
             _snapshotter: Some(snapshotter),
             _projector: projector_task,
-            _event_projector_task: event_projector_task,
+            _public_projector_task: public_projector_task,
             _private_projector_task: private_projector_task,
         }
     }
@@ -222,7 +242,7 @@ impl Drop for SymbolActorHandle {
         if let Some(task) = self._snapshotter.take() {
             task.abort();
         }
-        if let Some(task) = self._event_projector_task.take() {
+        if let Some(task) = self._public_projector_task.take() {
             task.abort();
         }
         if let Some(task) = self._private_projector_task.take() {

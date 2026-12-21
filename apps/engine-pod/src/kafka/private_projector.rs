@@ -10,14 +10,14 @@ use exchange_domain::Symbol;
 use tokio::task::JoinHandle;
 
 use super::EventPublisher;
-use super::event_projector::backoff;
-use super::private_spool::PrivateSpoolReader;
+use super::event_spool::EventSpoolReader;
+use super::projector_common::backoff;
 use crate::engine::symbol_actor::ActorProgress;
 
 /// Publishes projected private reports for one symbol at-least-once.
 pub(crate) struct PrivateProjector {
     symbol: Symbol,
-    spool: PrivateSpoolReader,
+    spool: EventSpoolReader<exchange_proto::exchange::v1::PrivateReportEnvelope>,
     publisher: Arc<dyn EventPublisher>,
     progress: Arc<ActorProgress>,
 }
@@ -25,7 +25,7 @@ pub(crate) struct PrivateProjector {
 impl PrivateProjector {
     pub(crate) fn spawn(
         symbol: Symbol,
-        spool: PrivateSpoolReader,
+        spool: EventSpoolReader<exchange_proto::exchange::v1::PrivateReportEnvelope>,
         publisher: Arc<dyn EventPublisher>,
         progress: Arc<ActorProgress>,
     ) -> JoinHandle<()> {
@@ -45,7 +45,7 @@ impl PrivateProjector {
             let notified = self.spool.notified();
             match self.spool.next_frame() {
                 Ok(Some(frame)) => {
-                    for report in &frame.reports {
+                    for report in &frame.items {
                         let mut attempts = 0u32;
                         loop {
                             attempts = attempts.saturating_add(1);
@@ -108,7 +108,7 @@ mod tests {
     use exchange_proto::exchange::v1::{MarketEventEnvelope, PrivateReportEnvelope};
 
     use super::*;
-    use crate::kafka::{KafkaError, PrivateSpool};
+    use crate::kafka::{EventSpool, KafkaError};
 
     struct RetryingPublisher {
         attempts: Mutex<Vec<String>>,
@@ -161,7 +161,8 @@ mod tests {
     #[tokio::test]
     async fn retries_current_record_until_ack_and_advances_after_all_reports() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spool = PrivateSpool::create(dir.path(), 0).expect("create spool");
+        let spool =
+            EventSpool::<PrivateReportEnvelope>::create(dir.path(), 0).expect("create spool");
         let (writer, reader) = spool.into_parts();
         writer
             .append(1, &[report("r1", 0), report("r2", 1)])
@@ -174,7 +175,7 @@ mod tests {
                 ("r2".to_string(), 1),
             ])),
         });
-        let (progress, _wake) = ActorProgress::new(0, None, 0);
+        let (progress, _wake) = ActorProgress::new(0, None, 0, 0);
         let task = PrivateProjector::spawn(
             Symbol::from("BTC-USD"),
             reader,

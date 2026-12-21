@@ -1,9 +1,10 @@
 //! Kafka-backed WAL shipping and node-loss fallback recovery.
 
 mod event_collector;
-mod event_projector;
+mod event_spool;
 mod private_projector;
-mod private_spool;
+mod projector_common;
+mod public_projector;
 mod rdkafka;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -23,9 +24,9 @@ use std::fmt;
 use crate::wal::{self, WalError, WalRecord};
 
 pub(crate) use event_collector::{EventBatch, EventProjection, ProjectionError};
-pub(crate) use event_projector::EventProjector;
+pub(crate) use event_spool::{EventSpool, EventSpoolWriter, SpoolError};
 pub(crate) use private_projector::PrivateProjector;
-pub(crate) use private_spool::{PrivateSpool, PrivateSpoolWriter, SpoolError};
+pub(crate) use public_projector::PublicProjector;
 pub(crate) use rdkafka::{RdKafkaEventPublisher, RdKafkaWalPublisher, RdKafkaWalSource};
 pub(crate) use wal_projector::WalProjector;
 
@@ -206,6 +207,12 @@ impl KafkaRuntime {
             wal_reader_factory,
             spool_root: data_dir.to_path_buf(),
         })
+    }
+
+    pub(crate) fn public_spool_dir(&self, symbol: &Symbol) -> PathBuf {
+        self.spool_root
+            .join(crate::engine::symbol_storage_name(symbol))
+            .join("public-spool")
     }
 
     pub(crate) fn private_spool_dir(&self, symbol: &Symbol) -> PathBuf {

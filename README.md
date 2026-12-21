@@ -21,7 +21,8 @@ history consumer; it serves live-only participant-scoped execution reports on
 `/v1/ws/private` and authenticated `GET /v1/orders*` history queries. `market-simulator` optionally
 generates demo activity (external Binance/Coinbase-anchored venue bots, spread
 bots and IOC flow bots over the same OAuth + gateway APIs, with synthetic
-fallback). Pod selection, fills history and the other apps are
+fallback). Pod selection, fills history, public trade/candle price history
+(planned on the at-least-once `market.events` stream) and the other apps are
 still future work.
 
 For local development with Kafka, S3-compatible checkpoints, PostgreSQL and
@@ -81,8 +82,9 @@ Checkpoints are written to `ENGINE_POD_CHECKPOINT_URL` (default
 `file://<data_dir>/checkpoints`; use an S3-compatible URL such as
 `s3://bucket/prefix` with object-store environment credentials for node-loss
 durability) every `ENGINE_POD_CHECKPOINT_INTERVAL` commands (default 10000,
-and only once all WAL records and private reports through the checkpoint are
-acknowledged by the WAL and private projectors when Kafka is enabled).
+and only once all WAL records, public events and private reports through the
+checkpoint are acknowledged by the WAL, public and private projectors when
+Kafka is enabled).
 
 Set `ENGINE_POD_KAFKA_BROKERS` to enable Kafka; `ENGINE_POD_KAFKA_TOPIC`
 defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
@@ -91,17 +93,15 @@ WAL records are binary frames keyed by symbol and are at-least-once
 (dedupe/recover by `symbol_seq`). Market events are public-safe protobuf records
 with generated contiguous public offsets (deduped by `(symbol, offset)`);
 private reports carry per-participant order/report fields with globally unique
-deterministic `event_id`/`fill_id` and explicit `report_index`. Public event
-projection is best-effort: the public Event Projector publishes records
-sequentially, retries only the current record with bounded attempts, and drops
-on exhaustion, so snapshots/public re-seeding and offset dedupe cover public
-loss. Private publication is at-least-once: the actor appends one frame per
-command to an ephemeral per-symbol disk spool, the Private Projector retries
-the current report forever until Kafka acks it, and checkpoints/WAL trimming
-wait for private acknowledgement; crash/recovery replay may duplicate reports,
-which consumers dedupe by global IDs. Persisted private report resources are a
-future slice. Without brokers configured the pod runs local-only (no
-projectors / private spool / Kafka fallback).
+deterministic `event_id`/`fill_id` and explicit `report_index`. Public and
+private publication are at-least-once: the actor appends one frame per command
+to ephemeral per-symbol public and private disk spools, the Public/Private
+Projectors retry the current record forever until Kafka acks it, and
+checkpoints/WAL trimming wait for all three shipped sequences; crash/recovery
+replay may duplicate records, which consumers dedupe by deterministic IDs.
+Private order history is projected into PostgreSQL by `private-market-data`
+for REST order queries; fills history remains future work. Without brokers
+configured the pod runs local-only (no projectors / spools / Kafka fallback).
 With Kafka enabled, a missing local WAL directory on startup triggers
 node-loss fallback from the checkpoint object + Kafka tail; retention gaps or
 an unavailable broker on that path refuse startup.

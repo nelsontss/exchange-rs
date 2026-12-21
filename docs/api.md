@@ -21,12 +21,15 @@ gateway ↔ pod protocol is in [system-design.md](system-design.md).
   persistence key must include the symbol (for example `(participant, symbol,
   order_id)`).
 - **Offsets** are non-negative JSON integers, per symbol, generated contiguously
-  and increasing by one per projected market-data record. Kafka
-  `market.events` can contain repeated records due to producer retries or
-  recovery replay; the live service deduplicates by `(symbol, offset)` and
-  never forwards a duplicate offset to WebSocket subscribers. Event publication
-  is best-effort, so a live consumer may observe an offset gap after dropped
-  Kafka publication; refetch the REST book snapshot to resynchronize.
+  and increasing by one per projected market-data record. Public event
+  publication is at-least-once: the engine retries the current event until
+  Kafka acknowledges it and only advances checkpoints once public and private
+  projection are acknowledged, so Kafka outages pause checkpoints instead of
+  dropping events. Kafka `market.events` can still contain repeated records
+  from retries or recovery replay; the live service deduplicates by
+  `(symbol, offset)` and never forwards a duplicate offset to WebSocket
+  subscribers. A live subscription is from subscribe time; refetch the REST
+  book snapshot to resynchronize the book if needed.
 - **Timestamps** (`ts`) are RFC 3339 in UTC with microseconds, e.g.
   `"2026-12-14T12:00:00.123456Z"`.
 - **Order entry is REST.** Fills, cancels and rejects are pushed on the private
@@ -426,6 +429,20 @@ state.
 `GET /v1/health` returns `{"status": "ok", "ts": "..."}` without
 authentication.
 
+### 4.7 Price history (planned)
+
+Public trade-based OHLCV history is planned on top of the at-least-once
+`market.events` stream, to be served by `market-data`:
+
+`GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=`
+
+- Public, no authentication; default interval `1m`, supported `1m`, `5m`,
+  `15m`, `1h`, `4h`, `1d`; `limit` default 200, max 1000.
+- Returns chronological ascending candles with `ts`, `open`, `high`, `low`,
+  `close`, and `volume` as decimal strings; empty buckets are omitted.
+- Backed by durable `market_history.trades` rows keyed by `(symbol, offset)`;
+  implementation is the next slice after public event reliability.
+
 ## 5. Public market-data WebSocket
 
 `wss://api.exchange.local/v1/ws/market`. No authentication in v1. This is a
@@ -532,9 +549,11 @@ Guarantees:
   ids.
 - Live public events are deduplicated by `(symbol, offset)`: repeated Kafka
   records or replayed offsets never produce duplicate WebSocket messages or
-  book updates within a process lifetime. Event publication is best-effort;
-  dropped records appear as offset gaps. Reconnect/refetch
-  `GET /v1/book/{symbol}` to resynchronize the book.
+  book updates within a process lifetime. Publication is at-least-once (Kafka
+  outages pause checkpoints instead of dropping events), so duplicates are
+  possible on retry/recovery but publication no longer drops under normal
+  Kafka outages. Reconnect/refetch `GET /v1/book/{symbol}` to resynchronize the
+  book after a restart or live-stream gap.
 - A slow consumer is disconnected with `1013` (`slow_consumer`); reconnect and
   refetch `GET /v1/book/{symbol}` if needed.
 

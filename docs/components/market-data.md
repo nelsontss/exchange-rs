@@ -75,9 +75,11 @@ market-data process
   published after the consumer is already running and buffered while loading.
 - `Ready` books dedupe and require contiguous public offsets; any gap or invalid
   event marks the book `Gap`, clearing it until the next REST request reloads
-  a fresh snapshot. Because event publication is best-effort, drops appear as
-  offset gaps and are healed by snapshot reload; WS subscribers remain connected
-  and keep receiving live events while a REST symbol is unloaded/gapped.
+  a fresh snapshot. Public event publication is at-least-once from engine-pod
+  (checkpoints wait for public acknowledgement); gaps can still appear from a
+  live-only consumer starting after events were published or runtime restarts,
+  and are healed by snapshot reload; WS subscribers remain connected and keep
+  receiving live events while a REST symbol is unloaded/gapped.
 - Duplicate Kafka records are deduplicated by `(symbol, offset)`: each symbol
   tracks its highest seen offset and records with `offset <= seen_offset` are
   dropped before WS fan-out and book application. Repeated offsets from
@@ -160,6 +162,25 @@ Behavior and isolation:
   snapshots, add a durable snapshot store / history buffer or symbol-sharded
   market-data ownership; this service's modules (`book`, `hub`, `snapshot`)
   are the extension seam.
+
+## Price history (planned next slice)
+
+Public trade history will consume the now at-least-once `market.events` stream
+through a durable history consumer separate from the live consumer:
+
+- Stable consumer group (`MARKET_DATA_HISTORY_GROUP_ID`, earliest reset),
+  commits Kafka offsets after PostgreSQL transactions.
+- Schema `market_history.trades` in `apps/market-data/migrations/`, keyed by
+  `(symbol, offset)` for idempotency, storing `price_ticks`, `quantity_lots`,
+  `taker_side`, `ts_micros` and `command_seq`; no raw event archive table.
+- Public REST `GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=` computes
+  OHLCV candles from trades (`1m`, `5m`, `15m`, `1h`, `4h`, `1d`; UTC-aligned
+  buckets; empty buckets omitted; decimal formatting via `MARKET_DATA_SYMBOLS`).
+- Query errors: `400 invalid_request`, `404 unknown_symbol`, `503
+  service_unavailable`; live WS/book delivery remains independent of
+  PostgreSQL availability.
+- This slice builds on the reliable public spool/projector checkpoint gate so
+  Kafka outages no longer drop public events before they can be archived.
 
 ## Consumer archetypes (future)
 

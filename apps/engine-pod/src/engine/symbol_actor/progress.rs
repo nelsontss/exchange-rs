@@ -11,9 +11,11 @@ struct ActorProgressState {
     checkpoint_result: Option<Result<u64, ()>>,
     wal_failed: bool,
     private_failed: bool,
+    public_failed: bool,
     shipped_seq: u64,
     shipped_position: Option<KafkaPosition>,
     private_shipped_seq: u64,
+    public_shipped_seq: u64,
 }
 
 /// Shared completion state written by background tasks and polled by the actor.
@@ -31,6 +33,7 @@ impl ActorProgress {
         shipped_seq: u64,
         shipped_position: Option<KafkaPosition>,
         private_shipped_seq: u64,
+        public_shipped_seq: u64,
     ) -> (Arc<Self>, Receiver<()>) {
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         (
@@ -39,9 +42,11 @@ impl ActorProgress {
                     checkpoint_result: None,
                     wal_failed: false,
                     private_failed: false,
+                    public_failed: false,
                     shipped_seq,
                     shipped_position,
                     private_shipped_seq,
+                    public_shipped_seq,
                 }),
                 pending: AtomicBool::new(false),
                 wake: wake_tx,
@@ -97,12 +102,29 @@ impl ActorProgress {
         self.wake();
     }
 
+    pub(crate) fn record_public_shipped(&self, seq: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && seq >= state.public_shipped_seq
+        {
+            state.public_shipped_seq = seq;
+        }
+        self.wake();
+    }
+
+    pub(crate) fn record_public_failed(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.public_failed = true;
+        }
+        self.pending.store(true, Ordering::Release);
+        self.wake();
+    }
+
     pub(super) fn take_checkpoint_result(&self) -> Result<Option<Result<u64, ()>>, ()> {
         if !self.pending.load(Ordering::Acquire) {
             return Ok(None);
         }
         let mut state = self.state.lock().map_err(|_| ())?;
-        if state.wal_failed || state.private_failed {
+        if state.wal_failed || state.private_failed || state.public_failed {
             return Err(());
         }
         let result = state.checkpoint_result.take();
@@ -112,7 +134,7 @@ impl ActorProgress {
 
     pub(super) fn shipped(&self) -> Result<(u64, Option<KafkaPosition>), ()> {
         let state = self.state.lock().map_err(|_| ())?;
-        if state.wal_failed || state.private_failed {
+        if state.wal_failed || state.private_failed || state.public_failed {
             return Err(());
         }
         Ok((state.shipped_seq, state.shipped_position.clone()))
@@ -120,9 +142,17 @@ impl ActorProgress {
 
     pub(crate) fn private_shipped(&self) -> Result<u64, ()> {
         let state = self.state.lock().map_err(|_| ())?;
-        if state.wal_failed || state.private_failed {
+        if state.wal_failed || state.private_failed || state.public_failed {
             return Err(());
         }
         Ok(state.private_shipped_seq)
+    }
+
+    pub(crate) fn public_shipped(&self) -> Result<u64, ()> {
+        let state = self.state.lock().map_err(|_| ())?;
+        if state.wal_failed || state.private_failed || state.public_failed {
+            return Err(());
+        }
+        Ok(state.public_shipped_seq)
     }
 }
