@@ -572,6 +572,15 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
     .expect("condition reached before timeout");
 }
 
+fn hex_symbol(symbol: &Symbol) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::new();
+    for byte in symbol.as_str().bytes() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn wal_empty(data_dir: &std::path::Path) -> bool {
     let dir = data_dir.join(BTC).join("wal");
     match fs::read_dir(dir) {
@@ -1009,7 +1018,7 @@ async fn event_projector_emits_public_events_and_private_reports() {
 }
 
 #[tokio::test]
-async fn event_publish_failure_retries_pending_batch_once() {
+async fn event_publish_failures_retry_without_duplicate_records() {
     let base = tempfile::tempdir().expect("tempdir");
     let data_dir = base.path().join("data");
     let checkpoint_objects = mock_checkpoint_object_store();
@@ -1019,7 +1028,8 @@ async fn event_publish_failure_retries_pending_batch_once() {
         .await
         .expect("open pod");
 
-    kafka.fail_next_events(2);
+    kafka.fail_next_public_events(2);
+    kafka.fail_next_private_events(2);
     accepted(
         pod.submit(order(
             "req-1",
@@ -1034,18 +1044,19 @@ async fn event_publish_failure_retries_pending_batch_once() {
     );
     wait_private_count(&kafka, &symbol, 1).await;
     wait_public_count(&kafka, &symbol, 2).await;
-    // Retries reuse the pending batch: shadow state was not re-applied.
+    // Retries reuse projected records: shadow state was not re-applied.
     assert_eq!(kafka.private_reports(&symbol).len(), 1);
     assert_eq!(kafka.public_events(&symbol).len(), 2);
 }
 
 #[tokio::test]
-async fn checkpoint_does_not_wait_for_event_projector() {
+async fn checkpoint_does_not_wait_for_public_event_projector() {
     let base = tempfile::tempdir().expect("tempdir");
     let data_dir = base.path().join("data");
     let checkpoint_objects = mock_checkpoint_object_store();
     let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
-    let (entered_rx, release_tx) = kafka.block_next_event_publish();
+    let symbol = Symbol::from(BTC);
+    let (entered_rx, release_tx) = kafka.block_next_public_publish();
     let pod = spawn_kafka_pod(data_dir.clone(), checkpoint_objects, kafka.clone(), 1)
         .await
         .expect("open pod");
@@ -1064,11 +1075,134 @@ async fn checkpoint_does_not_wait_for_event_projector() {
     );
     timeout(Duration::from_secs(1), entered_rx)
         .await
-        .expect("event publish enters")
+        .expect("public publish enters")
         .expect("entered signal");
-    wait_until(|| kafka.records_for(&Symbol::from(BTC)).len() == 1).await;
+    // Reliable private shipping completes and lets checkpoint/trimming proceed
+    // while the public best-effort publisher is still blocked.
     wait_until(|| wal_empty(&data_dir)).await;
-    release_tx.send(()).expect("release event publish");
+    wait_private_count(&kafka, &symbol, 1).await;
+    release_tx.send(()).expect("release public publish");
+}
+
+#[tokio::test]
+async fn checkpoint_waits_for_private_projector() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+    let (entered_rx, release_tx) = kafka.block_next_private_publish();
+    let pod = spawn_kafka_pod(data_dir.clone(), checkpoint_objects, kafka.clone(), 1)
+        .await
+        .expect("open pod");
+
+    accepted(
+        pod.submit(order(
+            "req-1",
+            "alice",
+            Side::Sell,
+            100,
+            5,
+            TimeInForce::Gtc,
+        ))
+        .await
+        .unwrap(),
+    );
+    timeout(Duration::from_secs(1), entered_rx)
+        .await
+        .expect("private publish enters")
+        .expect("entered signal");
+    // WAL and public events are shipped, but private ack is required before a
+    // checkpoint may be saved or WAL trimmed.
+    wait_until(|| kafka.records_for(&symbol).len() == 1).await;
+    wait_public_count(&kafka, &symbol, 2).await;
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        !wal_empty(&data_dir),
+        "checkpoint/trimming must wait for private projection"
+    );
+    assert!(kafka.private_reports(&symbol).is_empty());
+    release_tx.send(()).expect("release private publish");
+    wait_private_count(&kafka, &symbol, 1).await;
+    wait_until(|| wal_empty(&data_dir)).await;
+}
+
+#[tokio::test]
+async fn restart_replays_uncheckpointed_private_reports_from_wal() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let data_dir = base.path().join("data");
+    let checkpoint_objects = mock_checkpoint_object_store();
+    let kafka = Arc::new(FakeKafka::new("engine.wal.commands", 4));
+    let symbol = Symbol::from(BTC);
+    {
+        let pod = spawn_kafka_pod(
+            data_dir.clone(),
+            checkpoint_objects.clone(),
+            kafka.clone(),
+            1,
+        )
+        .await
+        .expect("open pod");
+        accepted(
+            pod.submit(order(
+                "req-1",
+                "alice",
+                Side::Sell,
+                100,
+                5,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        wait_until(|| wal_empty(&data_dir)).await;
+        assert_eq!(kafka.private_reports(&symbol).len(), 1);
+
+        // Command 2 is durable locally, but no private report can be published.
+        kafka.fail_next_private_events(usize::MAX);
+        accepted(
+            pod.submit(order(
+                "req-2",
+                "alice",
+                Side::Sell,
+                101,
+                1,
+                TimeInForce::Gtc,
+            ))
+            .await
+            .unwrap(),
+        );
+        wait_until(|| kafka.records_for(&symbol).len() == 2).await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !wal_empty(&data_dir),
+            "unacked private command must keep WAL un-trimmed"
+        );
+        assert_eq!(kafka.private_reports(&symbol).len(), 1);
+    }
+
+    kafka.fail_next_private_events(0);
+    let pod = spawn_kafka_pod(data_dir.clone(), checkpoint_objects, kafka.clone(), 1)
+        .await
+        .expect("reopen pod");
+    wait_private_count(&kafka, &symbol, 2).await;
+    wait_until(|| wal_empty(&data_dir)).await;
+    let reports = kafka.private_reports(&symbol);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1].command_seq, 2);
+    assert_eq!(reports[1].participant, "alice");
+    assert_eq!(
+        reports[1].event_id,
+        format!("evt-{}-2-0", hex_symbol(&symbol))
+    );
+    assert!(
+        data_dir
+            .join(super::symbol_storage_name(&symbol))
+            .join("private-spool")
+            .is_dir(),
+        "recovered private spool is recreated from WAL"
+    );
+    let _ = pod;
 }
 
 #[tokio::test]

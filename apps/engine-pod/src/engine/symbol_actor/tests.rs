@@ -146,6 +146,7 @@ async fn wal_append_and_sync_happen_before_engine_apply() {
         EventProjection::new(0, 0),
         EventBatch::default(),
         None,
+        None,
     );
 
     let reply = handle.try_submit(order("req-1")).expect("enqueue");
@@ -188,6 +189,7 @@ async fn sync_failure_does_not_apply_or_ack_and_stops_symbol() {
         None,
         EventProjection::new(0, 0),
         EventBatch::default(),
+        None,
         None,
     );
 
@@ -253,6 +255,7 @@ async fn queued_commands_each_append_and_sync_their_own_record() {
         None,
         EventProjection::new(0, 0),
         EventBatch::default(),
+        None,
         None,
     );
 
@@ -345,6 +348,7 @@ async fn checkpoint_upload_does_not_block_commands_and_trims_after_durable() {
         None,
         EventProjection::new(0, 0),
         EventBatch::default(),
+        None,
         None,
     );
 
@@ -446,6 +450,7 @@ async fn checkpoint_upload_failure_fail_stops_symbol_without_trim() {
         EventProjection::new(0, 0),
         EventBatch::default(),
         None,
+        None,
     );
 
     let first = handle.try_submit(order("req-1")).expect("enqueue first");
@@ -518,6 +523,7 @@ async fn queued_commands_fail_without_acking_on_wal_sync_failure() {
         None,
         EventProjection::new(0, 0),
         EventBatch::default(),
+        None,
         None,
     );
 

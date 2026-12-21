@@ -91,25 +91,30 @@ does the actor delete covered WAL segments after durable upload. On node-loss
 startup (missing local symbol WAL dir) recovery loads the checkpoint and
 replays Kafka records after its stored `{topic, partition, offset}` (or from
 sequence 1 when there is no checkpoint), materializing the tail into fresh
-local WAL. Kafka outages pause checkpoints/trimming and grow WAL; matching
-continues. The authoritative symbol actor applies committed commands with
-`matching-engine-rs` 0.2 synchronous event collection
-(`submit_collecting`/`cancel_collecting`) and projects public-safe events
-(Trade/LevelChanged/BboChanged, contiguous generated public offset) and
+local WAL. Kafka outages pause checkpoints/trimming and grow WAL and the
+per-symbol private spool; matching continues. The authoritative symbol actor
+applies committed commands with `matching-engine-rs` 0.2 synchronous event
+collection (`submit_collecting`/`cancel_collecting`) and projects public-safe
+events (Trade/LevelChanged/BboChanged, contiguous generated public offset) and
 per-participant private reports (Ack/Reject/CancelAck/Fill/Done, globally
 unique deterministic `event_id`/`fill_id`, explicit monotonic `report_index`)
-in-process during live apply and recovery replay. Two independent per-symbol
-async Event Projectors (public and private) receive those slices over separate
-bounded fire-and-forget channels (capacity 1024 each), publish records
-sequentially, retry only the current record with backoff up to a bounded
-attempt limit, and drop that record on exhaustion. Event projections are
-best-effort and do not gate checkpoints: public consumers dedupe by
-`(symbol, offset)`; the private WS hub drops duplicate/stale reports using
-per-`(participant, symbol)` monotonic `(command_seq, report_index)` watermarks,
-and clients still dedupe by global `event_id`/`fill_id` across restarts.
-Checkpoints and WAL trimming wait only for the WAL Projector
-(`shipped_seq >= last_seq`); Kafka event/WAL loss on the WAL path still pauses
-checkpoints and grows WAL. Public snapshots are computed on demand by the actor at a command boundary
+in-process during live apply and recovery replay. Public events go to a
+bounded fire-and-forget channel consumed by the best-effort public Event
+Projector (sequential per-record retries, bounded attempts then drop). Private
+reports are appended as one framed frame per command (empty frames included)
+to an ephemeral per-symbol disk spool under
+`<data_dir>/<symbol>/private-spool/`; the reliable Private Projector tails it
+sequentially, retries the current report forever until Kafka acks, and
+advances `private_shipped_seq` only after all reports for the command are
+acked (spool compacts when fully consumed). Checkpoints and WAL trimming wait
+for both WAL shipping and private acknowledgement (`shipped_seq >= last_seq`
+and `private_shipped_seq >= last_seq`); startup recreates the spool and
+replays the WAL/Kafka tail per command from the checkpoint. Public consumers
+dedupe by `(symbol, offset)`; the private WS hub drops duplicate/stale reports
+using per-`(participant, symbol)` monotonic `(command_seq, report_index)`
+watermarks, and clients still dedupe by global `event_id`/`fill_id` across
+restarts. Recovery replay can duplicate private reports (at-least-once to
+Kafka); public event projection remains best-effort. Public snapshots are computed on demand by the actor at a command boundary
 (authoritative `SymbolEngine` book + `latest_command_seq` + actor
 `public_offset`) and bundled into one `PublicBookSnapshot` response; snapshot
 requests go through a request/reply channel to the actor, which exclusively
@@ -155,14 +160,16 @@ feed mode is hybrid (external when fresh, synthetic fallback); integer exact
 tick rounding; active orders keyed by `(symbol, order_id)` with periodic
 max-age refresh and graceful-shutdown cancel. No engine/WAL/Kafka direct
 access; no balances/risk.
-`private-market-data` consumes `private.reports` at current end offsets and
-serves authenticated `/v1/ws/private`: the `auth` frame carries a JWT verified
-offline via `exchange-auth` against cached identity JWKS (`read` scope
-required; JWT expiry checked at handshake only), resolving participant from
-`sub`; `auth_ok` after 4401/4408 failure handling, participant-only routing via
-per-participant bounded broadcast channels with per-symbol `(command_seq,
-report_index)` dedupe watermarks while connected, slow-consumer close `1013`,
-and live-only reports. Public `market-data` stays unauthenticated. Password
+`private-market-data` consumes `private.reports` (upstream at-least-once from
+engine-pod's spool/projector) at current end offsets and serves authenticated
+`/v1/ws/private`: the `auth` frame carries a JWT verified offline via
+`exchange-auth` against cached identity JWKS (`read` scope required; JWT
+expiry checked at handshake only), resolving participant from `sub`; `auth_ok`
+after 4401/4408 failure handling, participant-only routing via per-participant
+bounded broadcast channels with per-symbol `(command_seq, report_index)`
+dedupe watermarks while connected, slow-consumer close `1013`, and live-only
+reports (a restarted service starts at end offsets, so persisted report
+resources remain future work). Public `market-data` stays unauthenticated. Password
 reset/email, key rotation, MFA/OIDC, idempotency table, pod selection,
 presence-based report routing, persisted report REST resources and epoch
 fencing are still future work. Public/private JSON message formatting and

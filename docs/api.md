@@ -675,9 +675,11 @@ Order finished:
   and `GET /v1/fills` from the last cursor you processed; then consume the live
   stream. Overlapping and replayed reports are expected because publication is
   at-least-once under retries/recovery; dedupe by the globally unique
-  `event_id` and `fill_id`. Private report publication is currently best-effort
-  (each record is retried with bounded attempts, then dropped); persisted
-  queryable report resources will back REST reconciliation in a future slice.
+  `event_id` and `fill_id`. The engine retries each private report until Kafka
+  acknowledges it and only advances checkpoints once private reports through a
+  command are acknowledged, so Kafka outages pause checkpoints instead of
+  dropping reports; persisted queryable report resources will back REST
+  reconciliation in a future slice.
 - Slow consumers (`1013 slow_consumer`) and idle connections (60s without
   client traffic) are closed; reconnect and resynchronize.
 - The stream carries `ack`, `reject` and `cancel_ack` for commands submitted

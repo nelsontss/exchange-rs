@@ -1,18 +1,56 @@
 //! WAL replay helper used during symbol startup recovery.
 
 use crate::engine::SymbolEngine;
-use crate::kafka::{EventBatch, EventProjection};
+use crate::kafka::{EventBatch, EventProjection, PrivateSpoolWriter, SpoolError};
 use crate::wal::{WalCommand, WalError, WalRecord};
 
-/// Replays recovered WAL records into an engine starting after `base_seq`,
-/// projecting the resulting events on a best-effort basis.
+/// Failure while replaying recovered WAL records.
+#[derive(Debug)]
+pub(crate) enum ReplayError {
+    /// WAL/sequence failure.
+    Wal(WalError),
+    /// Private spool append failure.
+    Spool(SpoolError),
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wal(error) => error.fmt(formatter),
+            Self::Spool(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+impl From<WalError> for ReplayError {
+    fn from(error: WalError) -> Self {
+        Self::Wal(error)
+    }
+}
+
+impl From<SpoolError> for ReplayError {
+    fn from(error: SpoolError) -> Self {
+        Self::Spool(error)
+    }
+}
+
+/// Replays recovered WAL records into an engine starting after `base_seq`.
+///
+/// Public events are appended to `recovered_events`; private reports are
+/// written as per-command frames to the spool when configured. Every recovered
+/// command appends a spool frame, including empty frames for commands with no
+/// private reports or projection errors, so private shipped progress can
+/// advance contiguously.
 pub(crate) fn replay_records<E: SymbolEngine>(
     engine: &mut E,
     records: &[WalRecord],
     base_seq: u64,
     event_projection: &mut EventProjection,
-    projected: &mut EventBatch,
-) -> Result<u64, WalError> {
+    recovered_events: &mut EventBatch,
+    private_spool: Option<&PrivateSpoolWriter>,
+) -> Result<u64, ReplayError> {
     let mut last_seq = base_seq;
     for record in records {
         let expected = last_seq
@@ -22,7 +60,8 @@ pub(crate) fn replay_records<E: SymbolEngine>(
             return Err(WalError::Sequence {
                 expected,
                 found: record.symbol_seq,
-            });
+            }
+            .into());
         }
         let projected_command = match &record.command {
             WalCommand::Submit(order) => {
@@ -49,13 +88,21 @@ pub(crate) fn replay_records<E: SymbolEngine>(
             }
         };
         match projected_command {
-            Ok(batch) => projected.extend(batch),
+            Ok(batch) => {
+                recovered_events.public_events.extend(batch.public_events);
+                if let Some(spool) = private_spool {
+                    spool.append(record.symbol_seq, &batch.private_reports)?;
+                }
+            }
             Err(error) => {
                 tracing::warn!(
                     command_seq = record.symbol_seq,
                     error = %error,
-                    "failed projecting recovered command events; dropping"
+                    "failed projecting recovered command events; dropping private reports"
                 );
+                if let Some(spool) = private_spool {
+                    spool.append(record.symbol_seq, &[])?;
+                }
             }
         }
         last_seq = record.symbol_seq;

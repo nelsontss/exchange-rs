@@ -178,6 +178,7 @@ async fn blocked_publish_does_not_block_actor_and_ships_in_sequence() {
         EventProjection::new(0, 0),
         EventBatch::default(),
         None,
+        None,
     );
 
     let first = handle
@@ -253,6 +254,7 @@ async fn projector_retries_failed_publish_from_same_sequence() {
         EventProjection::new(0, 0),
         EventBatch::default(),
         None,
+        None,
     );
     let reply = handle
         .try_submit(order("req-1", Side::Sell, 100, 1))
@@ -315,6 +317,7 @@ async fn checkpoint_waits_for_projection_and_records_kafka_position() {
         None,
         EventProjection::new(0, 0),
         EventBatch::default(),
+        None,
         None,
     );
 

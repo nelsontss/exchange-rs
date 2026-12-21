@@ -18,8 +18,9 @@ use crate::checkpoint::Checkpoint;
 use crate::engine::SymbolEngine;
 use crate::engine::clock::Clock;
 use crate::engine::snapshot::PublicBookSnapshot;
-use crate::kafka::{EventBatch, EventProjection, EventSenders};
+use crate::kafka::{EventBatch, EventProjection, PrivateSpoolWriter};
 use crate::wal::{LogStore, WalRecord};
+use exchange_proto::exchange::v1::MarketEventEnvelope;
 
 enum ActorEvent {
     Command(ActorCommand),
@@ -46,15 +47,17 @@ struct SymbolActor<E> {
     committed_seq: Arc<AtomicU64>,
     notify: Arc<Notify>,
     require_shipped: bool,
+    require_private_shipped: bool,
     recovered_events: EventBatch,
-    event_senders: Option<EventSenders>,
+    event_sender: Option<mpsc::Sender<Vec<MarketEventEnvelope>>>,
+    private_spool: Option<PrivateSpoolWriter>,
     checkpoint_in_flight: bool,
 }
 
 impl<E: SymbolEngine> SymbolActor<E> {
     fn run(mut self) {
         let recovered_events = std::mem::take(&mut self.recovered_events);
-        self.dispatch_events(recovered_events);
+        self.dispatch_public_events(recovered_events.public_events);
 
         while let Some(event) = self.next_event() {
             match event {
@@ -116,7 +119,9 @@ impl<E: SymbolEngine> SymbolActor<E> {
         }
         self.last_seq = sequence;
 
-        let reply = self.apply_command(command, &record);
+        let Ok(reply) = self.apply_command(command, &record) else {
+            return false;
+        };
         reply.send();
 
         self.committed_seq.store(self.last_seq, Ordering::Release);
@@ -124,7 +129,11 @@ impl<E: SymbolEngine> SymbolActor<E> {
         true
     }
 
-    fn apply_command(&mut self, command: ActorCommand, record: &WalRecord) -> CommandReply {
+    fn apply_command(
+        &mut self,
+        command: ActorCommand,
+        record: &WalRecord,
+    ) -> Result<CommandReply, ()> {
         match command {
             ActorCommand::Submit(order, reply) => {
                 let (ack, events) = self.engine.submit_collecting(&order, record.symbol_seq);
@@ -136,8 +145,8 @@ impl<E: SymbolEngine> SymbolActor<E> {
                     &ack,
                     events,
                 );
-                self.dispatch_projected(result, &order.symbol, record.symbol_seq);
-                CommandReply::Submit(reply, ack)
+                self.dispatch_projected(result, &order.symbol, record.symbol_seq)?;
+                Ok(CommandReply::Submit(reply, ack))
             }
             ActorCommand::Cancel(cancel, reply) => {
                 let (ack, events) = self.engine.cancel_collecting(&cancel, record.symbol_seq);
@@ -149,8 +158,8 @@ impl<E: SymbolEngine> SymbolActor<E> {
                     &ack,
                     events,
                 );
-                self.dispatch_projected(result, &cancel.symbol, record.symbol_seq);
-                CommandReply::Cancel(reply, ack)
+                self.dispatch_projected(result, &cancel.symbol, record.symbol_seq)?;
+                Ok(CommandReply::Cancel(reply, ack))
             }
         }
     }
@@ -168,54 +177,50 @@ impl<E: SymbolEngine> SymbolActor<E> {
         result: Result<EventBatch, crate::kafka::ProjectionError>,
         symbol: &exchange_domain::Symbol,
         command_seq: u64,
-    ) {
-        match result {
-            Ok(batch) => self.dispatch_events(batch),
+    ) -> Result<(), ()> {
+        let batch = match result {
+            Ok(batch) => batch,
             Err(error) => {
                 tracing::warn!(
                     symbol = %symbol,
                     command_seq,
                     error = %error,
-                    "failed projecting command events; dropping"
+                    "failed projecting command events; dropping private reports"
                 );
+                EventBatch::default()
             }
+        };
+        if let Some(spool) = &self.private_spool
+            && let Err(error) = spool.append(command_seq, &batch.private_reports)
+        {
+            tracing::error!(
+                symbol = %symbol,
+                command_seq,
+                error = %error,
+                "private spool append failed; stopping symbol"
+            );
+            return Err(());
         }
+        self.dispatch_public_events(batch.public_events);
+        Ok(())
     }
 
-    fn dispatch_events(&self, batch: EventBatch) {
-        if batch.is_empty() {
+    fn dispatch_public_events(&self, events: Vec<MarketEventEnvelope>) {
+        if events.is_empty() {
             return;
         }
-        let Some(senders) = &self.event_senders else {
+        let Some(sender) = &self.event_sender else {
             return;
         };
-        let EventBatch {
-            public_events,
-            private_reports,
-        } = batch;
-        if !public_events.is_empty() {
-            match senders.public.try_send(public_events) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(events)) => {
-                    tracing::warn!(
-                        public_events = events.len(),
-                        "public event projector queue full; dropping projected events"
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+        match sender.try_send(events) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(events)) => {
+                tracing::warn!(
+                    public_events = events.len(),
+                    "public event projector queue full; dropping projected events"
+                );
             }
-        }
-        if !private_reports.is_empty() {
-            match senders.private.try_send(private_reports) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(reports)) => {
-                    tracing::warn!(
-                        private_reports = reports.len(),
-                        "private report projector queue full; dropping projected reports"
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
@@ -252,6 +257,15 @@ impl<E: SymbolEngine> SymbolActor<E> {
         };
         if self.require_shipped && shipped_seq < self.last_seq {
             return true;
+        }
+        if self.require_private_shipped {
+            let private_shipped_seq = match self.progress.private_shipped() {
+                Ok(seq) => seq,
+                Err(()) => return false,
+            };
+            if private_shipped_seq < self.last_seq {
+                return true;
+            }
         }
 
         let Some(next_segment_seq) = self.last_seq.checked_add(1) else {

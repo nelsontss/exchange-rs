@@ -2,6 +2,8 @@
 
 mod event_collector;
 mod event_projector;
+mod private_projector;
+mod private_spool;
 mod rdkafka;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -21,7 +23,9 @@ use std::fmt;
 use crate::wal::{self, WalError, WalRecord};
 
 pub(crate) use event_collector::{EventBatch, EventProjection, ProjectionError};
-pub(crate) use event_projector::{EventProjector, EventSenders};
+pub(crate) use event_projector::EventProjector;
+pub(crate) use private_projector::PrivateProjector;
+pub(crate) use private_spool::{PrivateSpool, PrivateSpoolWriter, SpoolError};
 pub(crate) use rdkafka::{RdKafkaEventPublisher, RdKafkaWalPublisher, RdKafkaWalSource};
 pub(crate) use wal_projector::WalProjector;
 
@@ -177,6 +181,7 @@ pub(crate) struct KafkaRuntime {
     pub event_publisher: Arc<dyn EventPublisher>,
     pub source: Arc<dyn KafkaWalSource>,
     pub wal_reader_factory: WalReaderFactory,
+    spool_root: PathBuf,
 }
 
 impl KafkaRuntime {
@@ -199,6 +204,13 @@ impl KafkaRuntime {
             event_publisher,
             source,
             wal_reader_factory,
+            spool_root: data_dir.to_path_buf(),
         })
+    }
+
+    pub(crate) fn private_spool_dir(&self, symbol: &Symbol) -> PathBuf {
+        self.spool_root
+            .join(crate::engine::symbol_storage_name(symbol))
+            .join("private-spool")
     }
 }

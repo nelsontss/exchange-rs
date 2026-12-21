@@ -53,17 +53,6 @@ pub(crate) struct EventBatch {
     pub(crate) private_reports: Vec<PrivateReportEnvelope>,
 }
 
-impl EventBatch {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.public_events.is_empty() && self.private_reports.is_empty()
-    }
-
-    pub(crate) fn extend(&mut self, other: Self) {
-        self.public_events.extend(other.public_events);
-        self.private_reports.extend(other.private_reports);
-    }
-}
-
 /// Projection state carried by the symbol actor across live commands and WAL
 /// replay.
 pub(crate) struct EventProjection {

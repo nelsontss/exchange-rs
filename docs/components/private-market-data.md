@@ -106,9 +106,12 @@ flowchart TB
   group id per process, `enable.auto.commit=false`, no offset commits.
 - Consumer starts before the HTTP listener accepts traffic.
 - Every replica reads the full private topic and filters locally by
-  participant. Streams are live-only and best-effort: there is no replay for
-  disconnected/unauthenticated clients, and upstream engine-pod projection can
-  drop reports during Kafka outages.
+  participant. Streams are live-only: there is no replay for
+  disconnected/unauthenticated clients, and a service that boots after reports
+  were published starts at current end offsets and does not see those earlier
+  reports. Upstream engine-pod publication is at-least-once to
+  `private.reports`: it retries the current report until Kafka acknowledges it
+  and gates checkpoints/WAL trimming on private acknowledgement.
 - Within a running process, duplicate/stale reports are filtered by the hub
   watermarks before broadcast. Across restarts/reconnects the watermarks reset;
   Kafka replay/retry can still repeat reports, so the client dedupe contract is
@@ -147,6 +150,7 @@ flowchart TB
 | No auth within timeout | close `4408 auth_timeout` |
 | JWKS unavailable with no cached keys | close `1013 auth_unavailable` |
 | Kafka down/lagging at boot | startup fails; if running, consumer lag delays reports |
+| Upstream private publish failure | engine-pod retries the current report and pauses checkpoints/WAL trimming; reports arrive once Kafka recovers |
 | Malformed/unknown report | logged and dropped; service continues |
 | Duplicate/stale report | dropped by per-`(participant, symbol)` `(command_seq, report_index)` watermark |
 | Slow WebSocket client | broadcast receiver lags or write blocks → close `1013 slow_consumer` |

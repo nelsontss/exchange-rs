@@ -120,10 +120,13 @@ temporary boundaries:
 
 Reports are a Kafka projection, not an RPC return stream:
 
-- Producer: the symbol actor projects private reports and the per-symbol Event
-  Projector publishes `private.reports` best-effort, keyed by
-  `participant:symbol`, with deterministic `event_id`/`fill_id` and ordering
-  per participant/symbol (bounded retries then drop on exhaustion).
+- Producer: the symbol actor projects private reports, appends one frame per
+  command to the ephemeral per-symbol spool, and the Private Projector
+  publishes `private.reports` at-least-once, keyed by `participant:symbol`,
+  with deterministic globally unique `event_id`/`fill_id` and ordering per
+  participant/symbol. It retries the current report forever until Kafka acks
+  and checkpoints/WAL trimming wait for private acknowledgement; retries or
+  recovery replay may repeat reports, so consumers dedupe by ID.
 - Consumer: `private-market-data` consumes `private.reports`, verifies the
   client's JWT at WebSocket handshake and pushes live `api.md` JSON over
   `/v1/ws/private` only to that participant's connections. (A presence-based

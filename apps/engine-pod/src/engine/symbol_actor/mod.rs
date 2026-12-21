@@ -13,4 +13,4 @@ mod tests;
 
 pub(crate) use actor::SymbolActorHandle;
 pub(crate) use progress::ActorProgress;
-pub(crate) use replay::replay_records;
+pub(crate) use replay::{ReplayError, replay_records};

@@ -12,7 +12,7 @@ use super::order::{
     CancelAck, CancelRejectCode, CancelRequest, CommandError, Order, RejectCode, SubmitAck,
 };
 use super::snapshot::{BookSnapshotError, PublicBookSnapshot};
-use super::symbol_actor::replay_records;
+use super::symbol_actor::{ReplayError, replay_records};
 use super::{MatchingSymbolEngine, SymbolEngine};
 use std::fmt;
 
@@ -22,7 +22,7 @@ use crate::checkpoint::{
 };
 use crate::kafka::{
     EventBatch, EventProjection, EventPublisher, KafkaConfig, KafkaError, KafkaRuntime,
-    WalPublisher, WalReader,
+    PrivateSpool, PrivateSpoolWriter, SpoolError, WalPublisher, WalReader,
 };
 use crate::wal::{FileSegmentLog, LogStore, WalError, WalRecord};
 
@@ -41,6 +41,8 @@ pub enum PodError {
     Checkpoint(String),
     /// Kafka client/broker/fallback failure.
     Kafka(String),
+    /// Private spool filesystem/framing failure.
+    Spool(String),
     /// Invalid pod configuration.
     Config(String),
 }
@@ -51,6 +53,7 @@ impl fmt::Display for PodError {
             Self::Wal(error) => write!(formatter, "wal error: {error}"),
             Self::Checkpoint(message) => write!(formatter, "checkpoint error: {message}"),
             Self::Kafka(message) => write!(formatter, "kafka error: {message}"),
+            Self::Spool(message) => write!(formatter, "private spool error: {message}"),
             Self::Config(message) => write!(formatter, "pod config: {message}"),
         }
     }
@@ -80,6 +83,21 @@ impl From<CheckpointError> for PodError {
 impl From<KafkaError> for PodError {
     fn from(error: KafkaError) -> Self {
         Self::Kafka(error.to_string())
+    }
+}
+
+impl From<SpoolError> for PodError {
+    fn from(error: SpoolError) -> Self {
+        Self::Spool(error.to_string())
+    }
+}
+
+impl From<ReplayError> for PodError {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::Wal(error) => Self::Wal(error),
+            ReplayError::Spool(error) => Self::Spool(error.to_string()),
+        }
     }
 }
 
@@ -311,6 +329,7 @@ impl Pod {
                 startup.event_projection,
                 startup.recovered_events,
                 startup.event_publisher,
+                startup.private_spool,
             );
             let previous = handles.insert(symbol.clone(), handle);
             assert!(previous.is_none(), "duplicate symbol config: {symbol}");
@@ -404,6 +423,7 @@ struct SymbolStartup<E> {
     event_projection: EventProjection,
     recovered_events: EventBatch,
     event_publisher: Option<Arc<dyn EventPublisher>>,
+    private_spool: Option<PrivateSpool>,
 }
 
 async fn start_symbol<E, F, G, H>(
@@ -432,6 +452,13 @@ where
     let mut event_projection =
         EventProjection::new(checkpoint_public_offset, engine.engine_sequence());
     let mut recovered_events = EventBatch::default();
+    let private_spool = match kafka {
+        Some(runtime) => Some(PrivateSpool::create(
+            runtime.private_spool_dir(symbol),
+            base_seq,
+        )?),
+        None => None,
+    };
     let (mut store, local_records, wal_missing) = log_factory(symbol, base_seq)?;
 
     let (last_seq, shipped_seq, shipped_position) = if wal_missing {
@@ -445,6 +472,7 @@ where
                 &mut store,
                 &mut event_projection,
                 &mut recovered_events,
+                private_spool.as_ref().map(PrivateSpool::writer),
             )
             .await?;
             (last, last, position.or_else(|| checkpoint_position.clone()))
@@ -455,6 +483,7 @@ where
                 base_seq,
                 &mut event_projection,
                 &mut recovered_events,
+                private_spool.as_ref().map(PrivateSpool::writer),
             )?;
             (last, base_seq, checkpoint_position.clone())
         }
@@ -465,6 +494,7 @@ where
             base_seq,
             &mut event_projection,
             &mut recovered_events,
+            private_spool.as_ref().map(PrivateSpool::writer),
         )?;
         (last, base_seq, checkpoint_position.clone())
     };
@@ -485,6 +515,7 @@ where
         event_projection,
         recovered_events,
         event_publisher,
+        private_spool,
     })
 }
 
@@ -525,6 +556,7 @@ async fn recover_from_kafka<E: SymbolEngine>(
     store: &mut Box<dyn LogStore>,
     event_projection: &mut EventProjection,
     recovered_events: &mut EventBatch,
+    private_spool: Option<&PrivateSpoolWriter>,
 ) -> Result<(u64, Option<KafkaPosition>), PodError> {
     let recovered = runtime
         .source
@@ -542,6 +574,7 @@ async fn recover_from_kafka<E: SymbolEngine>(
         base_seq,
         event_projection,
         recovered_events,
+        private_spool,
     )?;
     store.append(&recovered.records)?;
     store.sync()?;
