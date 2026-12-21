@@ -214,6 +214,7 @@ impl<T: Message + Default> EventSpoolReader<T> {
     }
 
     /// Reads the next unacknowledged frame, or `None` when caught up.
+    #[cfg(test)]
     pub(crate) fn next_frame(&self) -> Result<Option<SpoolFrame<T>>, SpoolError> {
         let mut state = self
             .shared
@@ -223,67 +224,44 @@ impl<T: Message + Default> EventSpoolReader<T> {
         if state.consumed_bytes == state.written_bytes {
             return Ok(None);
         }
-        if state.consumed_bytes > state.written_bytes {
-            return Err(SpoolError::Corrupt(
-                "event spool consumed offset beyond written bytes".to_string(),
-            ));
-        }
-
-        let start = state.consumed_bytes;
-        state.reader.seek(SeekFrom::Start(start))?;
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        state.reader.read_exact(&mut header)?;
-
-        let version = u16::from_le_bytes([header[0], header[1]]);
-        if version != SPOOL_VERSION {
-            return Err(SpoolError::Corrupt(format!(
-                "unsupported event spool version {version}"
-            )));
-        }
-        let body_len = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
-        if body_len > MAX_FRAME_BODY_LEN {
-            return Err(SpoolError::Corrupt(format!(
-                "event spool frame length {body_len} exceeds maximum"
-            )));
-        }
-        let end_offset = start
-            .checked_add(FRAME_HEADER_LEN as u64)
-            .and_then(|offset| offset.checked_add(body_len as u64))
-            .ok_or_else(|| SpoolError::Corrupt("event spool frame offset overflow".to_string()))?;
-        if end_offset > state.written_bytes {
-            return Err(SpoolError::Corrupt(
-                "event spool frame extends beyond written bytes".to_string(),
-            ));
-        }
-
-        let mut body = vec![0u8; body_len];
-        state.reader.read_exact(&mut body)?;
-        let expected_crc = u32::from_le_bytes([header[6], header[7], header[8], header[9]]);
-        let mut hasher = Hasher::new();
-        hasher.update(&header[..6]);
-        hasher.update(&body);
-        if hasher.finalize() != expected_crc {
-            return Err(SpoolError::Corrupt(
-                "event spool frame crc mismatch".to_string(),
-            ));
-        }
-
-        let (command_seq, items) = decode_body::<T>(&body)?;
         let expected = state
             .consumed_seq
             .checked_add(1)
             .ok_or_else(|| SpoolError::Corrupt("event spool sequence overflow".to_string()))?;
-        if command_seq != expected {
-            return Err(SpoolError::Sequence {
-                expected,
-                found: command_seq,
-            });
+        let start = state.consumed_bytes;
+        let written = state.written_bytes;
+        read_frame(&mut state, start, written, expected).map(Some)
+    }
+
+    /// Reads up to `max_frames`/`max_items` unacknowledged frames in order.
+    ///
+    /// Frames stay unacknowledged until each is passed to [`ack_frame`](Self::ack_frame).
+    pub(crate) fn next_batch(
+        &self,
+        max_frames: usize,
+        max_items: usize,
+    ) -> Result<Vec<SpoolFrame<T>>, SpoolError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| SpoolError::Corrupt("event spool lock poisoned".to_string()))?;
+        let mut frames = Vec::new();
+        let mut items = 0usize;
+        let mut offset = state.consumed_bytes;
+        let mut seq = state.consumed_seq;
+        let written = state.written_bytes;
+        while frames.len() < max_frames && items < max_items && offset < written {
+            let expected = seq
+                .checked_add(1)
+                .ok_or_else(|| SpoolError::Corrupt("event spool sequence overflow".to_string()))?;
+            let frame = read_frame(&mut state, offset, written, expected)?;
+            items = items.saturating_add(frame.items.len());
+            offset = frame.end_offset;
+            seq = frame.command_seq;
+            frames.push(frame);
         }
-        Ok(Some(SpoolFrame {
-            command_seq,
-            items,
-            end_offset,
-        }))
+        Ok(frames)
     }
 
     /// Marks a fully published frame consumed so the writer may compact.
@@ -312,6 +290,69 @@ impl<T: Message + Default> EventSpoolReader<T> {
         state.consumed_seq = frame.command_seq;
         Ok(())
     }
+}
+
+fn read_frame<T: Message + Default>(
+    state: &mut SpoolState,
+    start: u64,
+    written_bytes: u64,
+    expected_seq: u64,
+) -> Result<SpoolFrame<T>, SpoolError> {
+    if start > written_bytes {
+        return Err(SpoolError::Corrupt(
+            "event spool consumed offset beyond written bytes".to_string(),
+        ));
+    }
+    state.reader.seek(SeekFrom::Start(start))?;
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    state.reader.read_exact(&mut header)?;
+
+    let version = u16::from_le_bytes([header[0], header[1]]);
+    if version != SPOOL_VERSION {
+        return Err(SpoolError::Corrupt(format!(
+            "unsupported event spool version {version}"
+        )));
+    }
+    let body_len = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
+    if body_len > MAX_FRAME_BODY_LEN {
+        return Err(SpoolError::Corrupt(format!(
+            "event spool frame length {body_len} exceeds maximum"
+        )));
+    }
+    let end_offset = start
+        .checked_add(FRAME_HEADER_LEN as u64)
+        .and_then(|offset| offset.checked_add(body_len as u64))
+        .ok_or_else(|| SpoolError::Corrupt("event spool frame offset overflow".to_string()))?;
+    if end_offset > written_bytes {
+        return Err(SpoolError::Corrupt(
+            "event spool frame extends beyond written bytes".to_string(),
+        ));
+    }
+
+    let mut body = vec![0u8; body_len];
+    state.reader.read_exact(&mut body)?;
+    let expected_crc = u32::from_le_bytes([header[6], header[7], header[8], header[9]]);
+    let mut hasher = Hasher::new();
+    hasher.update(&header[..6]);
+    hasher.update(&body);
+    if hasher.finalize() != expected_crc {
+        return Err(SpoolError::Corrupt(
+            "event spool frame crc mismatch".to_string(),
+        ));
+    }
+
+    let (command_seq, items) = decode_body::<T>(&body)?;
+    if command_seq != expected_seq {
+        return Err(SpoolError::Sequence {
+            expected: expected_seq,
+            found: command_seq,
+        });
+    }
+    Ok(SpoolFrame {
+        command_seq,
+        items,
+        end_offset,
+    })
 }
 
 fn encode_frame<T: Message>(command_seq: u64, items: &[T]) -> Result<Vec<u8>, SpoolError> {
@@ -491,5 +532,41 @@ mod tests {
         let reader = spool.reader();
         let frame = reader.next_frame().expect("read").expect("frame");
         assert_eq!(frame.command_seq, 1);
+    }
+
+    #[test]
+    fn batch_peeks_multiple_frames_until_acknowledged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = EventSpool::<PrivateReportEnvelope>::create(dir.path(), 0).expect("create");
+        let (writer, reader) = spool.into_parts();
+        writer
+            .append(1, &[report("evt-1", 1)])
+            .expect("append seq 1");
+        writer.append(2, &[]).expect("append seq 2");
+        writer
+            .append(3, &[report("evt-3", 3)])
+            .expect("append seq 3");
+
+        let batch = reader.next_batch(2, 10).expect("read batch");
+        assert_eq!(
+            batch.iter().map(|f| f.command_seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        // Unacknowledged frames are read again with the same sequence.
+        let repeated = reader.next_batch(2, 10).expect("peek again");
+        assert_eq!(
+            repeated.iter().map(|f| f.command_seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        for frame in &batch {
+            reader.ack_frame(frame).expect("ack frame");
+        }
+        let next = reader.next_batch(10, 10).expect("read tail");
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].command_seq, 3);
+        assert_eq!(next[0].items[0].event_id, "evt-3");
+        reader.ack_frame(&next[0]).expect("ack frame 3");
+        assert!(reader.next_batch(10, 10).expect("caught up").is_empty());
     }
 }

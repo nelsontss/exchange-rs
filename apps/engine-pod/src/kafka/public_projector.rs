@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::EventPublisher;
 use super::event_spool::EventSpoolReader;
-use super::projector_common::backoff;
+use super::projector_common::{backoff, next_batch};
 use crate::engine::symbol_actor::ActorProgress;
 
 /// Publishes projected public events for one symbol at-least-once.
@@ -43,47 +43,8 @@ impl PublicProjector {
     async fn run(self) {
         loop {
             let notified = self.spool.notified();
-            match self.spool.next_frame() {
-                Ok(Some(frame)) => {
-                    for event in &frame.items {
-                        let mut attempts = 0u32;
-                        loop {
-                            attempts = attempts.saturating_add(1);
-                            match self
-                                .publisher
-                                .publish_public(&self.symbol, std::slice::from_ref(event))
-                                .await
-                            {
-                                Ok(()) => break,
-                                Err(error) => {
-                                    if attempts == 1 || attempts.is_multiple_of(10) {
-                                        tracing::warn!(
-                                            symbol = %self.symbol,
-                                            command_seq = frame.command_seq,
-                                            offset = event.offset,
-                                            attempts,
-                                            error = %error,
-                                            "public event publish failed; retrying current record"
-                                        );
-                                    }
-                                    tokio::time::sleep(backoff(attempts)).await;
-                                }
-                            }
-                        }
-                    }
-                    if let Err(error) = self.spool.ack_frame(&frame) {
-                        tracing::error!(
-                            symbol = %self.symbol,
-                            command_seq = frame.command_seq,
-                            error = %error,
-                            "failed acknowledging public spool frame; stopping public projection"
-                        );
-                        self.progress.record_public_failed();
-                        return;
-                    }
-                    self.progress.record_public_shipped(frame.command_seq);
-                }
-                Ok(None) => notified.await,
+            let frames = match next_batch(&self.spool) {
+                Ok(frames) => frames,
                 Err(error) => {
                     tracing::error!(
                         symbol = %self.symbol,
@@ -93,6 +54,52 @@ impl PublicProjector {
                     self.progress.record_public_failed();
                     return;
                 }
+            };
+            if frames.is_empty() {
+                notified.await;
+                continue;
+            }
+            let first_seq = frames[0].command_seq;
+            let items: Vec<_> = frames
+                .iter()
+                .flat_map(|frame| frame.items.iter().cloned())
+                .collect();
+            if !items.is_empty() {
+                let mut attempts = 0u32;
+                loop {
+                    attempts = attempts.saturating_add(1);
+                    match self.publisher.publish_public(&self.symbol, &items).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            if attempts == 1 || attempts.is_multiple_of(10) {
+                                tracing::warn!(
+                                    symbol = %self.symbol,
+                                    command_seq = first_seq,
+                                    events = items.len(),
+                                    attempts,
+                                    error = %error,
+                                    "public event publish failed; retrying current batch"
+                                );
+                            }
+                            tokio::time::sleep(backoff(attempts)).await;
+                        }
+                    }
+                }
+            }
+            for frame in &frames {
+                if let Err(error) = self.spool.ack_frame(frame) {
+                    tracing::error!(
+                        symbol = %self.symbol,
+                        command_seq = frame.command_seq,
+                        error = %error,
+                        "failed acknowledging public spool frame; stopping public projection"
+                    );
+                    self.progress.record_public_failed();
+                    return;
+                }
+            }
+            if let Some(last) = frames.last() {
+                self.progress.record_public_shipped(last.command_seq);
             }
         }
     }
@@ -100,7 +107,6 @@ impl PublicProjector {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -114,8 +120,8 @@ mod tests {
     use crate::kafka::{EventSpool, KafkaError};
 
     struct RetryingPublisher {
-        attempts: Mutex<Vec<u64>>,
-        failures: Mutex<HashMap<u64, usize>>,
+        attempts: Mutex<Vec<Vec<u64>>>,
+        failures_remaining: Mutex<usize>,
     }
 
     #[async_trait]
@@ -125,12 +131,10 @@ mod tests {
             _symbol: &Symbol,
             events: &[MarketEventEnvelope],
         ) -> Result<(), KafkaError> {
-            let offset = events[0].offset;
-            self.attempts.lock().expect("attempts lock").push(offset);
-            let mut failures = self.failures.lock().expect("failures lock");
-            if let Some(remaining) = failures.get_mut(&offset)
-                && *remaining > 0
-            {
+            let offsets: Vec<u64> = events.iter().map(|event| event.offset).collect();
+            self.attempts.lock().expect("attempts lock").push(offsets);
+            let mut remaining = self.failures_remaining.lock().expect("failures lock");
+            if *remaining > 0 {
                 *remaining -= 1;
                 return Err(KafkaError::Backend("simulated failure".to_string()));
             }
@@ -161,17 +165,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_current_event_until_ack_and_advances_after_all_events() {
+    async fn retries_current_batch_until_ack_and_advances_after_all_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spool = EventSpool::<MarketEventEnvelope>::create(dir.path(), 0).expect("create spool");
         let (writer, reader) = spool.into_parts();
         writer
             .append(1, &[level_event(1), level_event(2)])
-            .expect("append frame");
+            .expect("append frame 1");
+        writer.append(2, &[level_event(3)]).expect("append frame 2");
 
         let publisher = Arc::new(RetryingPublisher {
             attempts: Mutex::new(Vec::new()),
-            failures: Mutex::new(HashMap::from([(1, 2), (2, 1)])),
+            failures_remaining: Mutex::new(2),
         });
         let (progress, _wake) = ActorProgress::new(0, None, 0, 0);
         let task = PublicProjector::spawn(
@@ -183,7 +188,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if progress.public_shipped() == Ok(1) {
+                if progress.public_shipped() == Ok(2) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -193,7 +198,7 @@ mod tests {
         .expect("public projector catches up");
         assert_eq!(
             *publisher.attempts.lock().expect("attempts lock"),
-            vec![1, 1, 1, 2, 2]
+            vec![vec![1, 2, 3], vec![1, 2, 3], vec![1, 2, 3]]
         );
         task.abort();
     }

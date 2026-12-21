@@ -241,13 +241,14 @@ sequenceDiagram
    records and retries indefinitely; checkpoints and WAL trimming wait for it
    to acknowledge through the barrier, so WAL grows while Kafka is behind. The
    private path appends one per-command frame to an ephemeral per-symbol disk
-   spool; the Private Projector consumes frames sequentially, retries the
-   current report until Kafka acknowledges it, and advances
-   `private_shipped_seq` only after all reports for a command are acked. The
-   public path uses the same spool/projector model for `market.events` and
-   advances `public_shipped_seq` only after all public events for a command
-   are acked. Checkpoints and WAL trimming wait for `private_shipped_seq` and
-   `public_shipped_seq` through `last_seq`, so Kafka outages grow WAL/spools
+   spool; the Private Projector consumes frames in bounded batches, retries the
+   current batch until Kafka acknowledges every report, and advances
+   `private_shipped_seq` only after all reports for the batch's frames are
+   acked. The public path uses the same spool/projector model for
+   `market.events` and advances `public_shipped_seq` only after all public
+   events for the batch's frames are acked. Checkpoints and WAL trimming wait
+   for `private_shipped_seq` and `public_shipped_seq` through `last_seq`, so
+   Kafka outages grow WAL/spools
    instead of dropping events/reports; restart replays WAL from the last
    checkpoint and recreates both spools. Deterministic IDs let consumers dedupe
    retries/replays; order history is projected into PostgreSQL by
@@ -369,8 +370,8 @@ That is the explicit trade.
   Kafka `private.reports` (key = `participant:symbol`, ordered per
   participant/symbol, globally unique deterministic `event_id`/`fill_id`,
   monotonic `report_index` on the envelope). The Private Projector publishes
-  records sequentially, retries the current record forever, and advances
-  `private_shipped_seq` only after all reports for the command are
+  bounded batches of frames, retries the current batch forever, and advances
+  `private_shipped_seq` only after all reports for the batch's frames are
   acknowledged; checkpoints/WAL trimming wait for it. The private market-data
   service consumes the topic, drops duplicate/stale reports per
   `(participant, symbol)` using a monotonic `(command_seq, report_index)`

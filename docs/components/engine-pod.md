@@ -342,12 +342,13 @@ both reliable projection paths; `kafka/public_projector.rs` and
   items (empty frames included for zero-item commands or projection errors).
   Appends are local sequential writes without fsync; WAL + checkpoint replay is
   the durability boundary. A spool append failure fail-stops the symbol.
-- Each projector tails its spool sequentially, publishes one record at a time,
-  and retries the current record forever with backoff on Kafka failure, never
-  skipping or dropping it. After all items in a frame are acknowledged it marks
-  the frame consumed, advances `public_shipped_seq` or `private_shipped_seq` in
-  `ActorProgress`, and wakes the actor. Each spool compacts back to offset zero
-  once fully consumed.
+- Each projector tails its spool in bounded batches (up to 1024 frames /
+  4096 items), publishes all records in a batch together, and retries the
+  current batch forever with backoff on Kafka failure, never skipping or
+  dropping it. After every record in the batch is acknowledged it marks each
+  frame consumed, advances `public_shipped_seq` or `private_shipped_seq` in
+  `ActorProgress` through the last frame, and wakes the actor. Each spool
+  compacts back to offset zero once fully consumed.
 - A fatal spool read/ack/projector error records a public/private failure in
   `ActorProgress`, causing the actor to fail-stop that symbol.
 - At-least-once contract: Kafka retries/recovery/restarts can repeat public
