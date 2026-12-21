@@ -8,8 +8,8 @@ client-facing behavior is in [../../docs/api.md](../../docs/api.md).
 Status: implemented command handling, WAL, checkpoints, at-least-once WAL
 shipping, at-least-once private report publication with a per-symbol spool and
 checkpoint gate, best-effort public market-event projection and WAL-fallback
-recovery; persisted private report resources and epoch fencing are future
-work. For the local Kafka/S3 dev stack and direct gRPC
+recovery; private order history/REST queries live in `private-market-data`;
+epoch fencing is future work. For the local Kafka/S3 dev stack and direct gRPC
 interaction, see [../../docs/local-dev.md](../../docs/local-dev.md); local pod
 env defaults live in [`dev.env`](dev.env).
 
@@ -333,7 +333,9 @@ per-symbol projector tasks.
   spool instead of dropping private reports. The private WS hub drops
   duplicate/stale live reports by per-`(participant, symbol)` monotonic
   `(command_seq, report_index)` watermarks; private consumers still dedupe by
-  `event_id`/`fill_id`; persisted queryable resources are a future slice.
+  `event_id`/`fill_id`; order history is projected into PostgreSQL by
+  `private-market-data` for REST reconciliation, while fills history remains
+  future work.
 
 ## Node-loss fallback
 
@@ -422,7 +424,8 @@ L2 snapshot plus `latest_command_seq` and `last_offset`:
 - Epoch fencing/ownership leases in pod command gating and Kafka produce.
 - WAL/checkpoint hardening: locking, directory fsync, streaming recovery,
   retention/checkpoint config tuning.
-- Persist private reports as queryable resources for REST reconciliation.
+- Optional fills history persistence in `private-market-data` if clients later
+  need per-fill REST reconciliation.
 - Public event publish retry limits/queue capacity and private spool retention
   settings can become configurable if outage tolerances differ from the
   built-in constants.

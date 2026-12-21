@@ -7,9 +7,11 @@ client contract is [../../docs/api.md](../../docs/api.md).
 Status: first scaffold implemented with `POST /v1/orders`,
 `POST /v1/orders/{order_id}/cancel` and `GET /v1/health` against one engine
 pod. Trading endpoints require a Bearer JWT issued by `identity` and `trade`
-scope, verified offline via `exchange-auth` cached JWKS. Control-plane
-symbol/placement watch, pod selection, queries, idempotency and rate limits are
-future work.
+scope, verified offline via `exchange-auth` cached JWKS. Order history queries
+(`GET /v1/orders*`) are served by `private-market-data` from its PostgreSQL
+order read model; the gateway stays command-only with no database dependency.
+Control-plane symbol/placement watch, pod selection, idempotency and rate
+limits are future work.
 
 ## Layout
 

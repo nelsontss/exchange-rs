@@ -114,6 +114,8 @@ async fn run_scenario() -> Result<(), String> {
     let gateway_addr = "127.0.0.1:18088".to_string();
     let private_addr = "127.0.0.1:18089".to_string();
     let identity_addr = "127.0.0.1:18083".to_string();
+    let database_url = env::var("E2E_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://exchange:exchange@127.0.0.1:55432/identity".to_string());
     let pod_url = format!("http://{pod_addr}");
     let gateway_url = format!("http://{gateway_addr}");
     let private_url = format!("http://{private_addr}");
@@ -157,6 +159,11 @@ async fn run_scenario() -> Result<(), String> {
         ("PRIVATE_DATA_ADDR", private_addr.clone()),
         ("PRIVATE_DATA_KAFKA_BROKERS", kafka_brokers),
         ("PRIVATE_DATA_KAFKA_TOPIC", "private.reports".to_string()),
+        ("PRIVATE_DATA_DATABASE_URL", database_url),
+        (
+            "PRIVATE_DATA_HISTORY_GROUP_ID",
+            "private-data-e2e-history".to_string(),
+        ),
         ("PRIVATE_DATA_SYMBOLS", "SOL-USD:0.01:0.0001".to_string()),
         (
             "PRIVATE_DATA_JWKS_URL",
@@ -360,8 +367,204 @@ async fn run_scenario() -> Result<(), String> {
     assert_eq!(done["remaining_quantity"], "0.6000");
     assert_private_shape(&done);
 
-    println!("private market-data auth + isolation + reports ok");
+    // Durable history projection: REST order queries serve the same lifecycle.
+    let bob_order = wait_order(
+        &client,
+        &private_url,
+        &bob.access_token,
+        "SOL-USD",
+        &buy_order_id,
+        ("filled", "0.4000", "0.0000"),
+    )
+    .await?;
+    assert_eq!(bob_order["request_id"], "priv-buy");
+    assert_eq!(bob_order["side"], "buy");
+    assert_eq!(bob_order["price"], "2000.50");
+    assert_eq!(bob_order["quantity"], "0.4000");
+    assert_eq!(bob_order["time_in_force"], "gtc");
+    assert!(bob_order["created_at"].as_str().is_some());
+    assert!(bob_order["updated_at"].as_str().is_some());
+
+    let alice_order = wait_order(
+        &client,
+        &private_url,
+        &alice.access_token,
+        "SOL-USD",
+        &sell_order_id,
+        ("cancelled", "0.4000", "0.6000"),
+    )
+    .await?;
+    assert_eq!(alice_order["request_id"], "priv-sell");
+    assert_eq!(alice_order["side"], "sell");
+    assert_eq!(alice_order["price"], "2000.50");
+    assert_eq!(alice_order["quantity"], "1.0000");
+
+    let cancelled = get_json(
+        &client,
+        &format!("{private_url}/v1/orders?symbol=SOL-USD&status=cancelled"),
+        Some(&alice.access_token),
+    )
+    .await?;
+    assert_eq!(cancelled.0, StatusCode::OK);
+    let cancelled_orders = cancelled.1["orders"].as_array().expect("orders");
+    assert_eq!(cancelled_orders.len(), 1);
+    assert_eq!(cancelled_orders[0]["order_id"], sell_order_id);
+
+    let partial = get_json(
+        &client,
+        &format!("{private_url}/v1/orders?symbol=SOL-USD&status=open"),
+        Some(&alice.access_token),
+    )
+    .await?;
+    assert_eq!(partial.0, StatusCode::OK);
+    assert!(partial.1["orders"].as_array().expect("orders").is_empty());
+
+    let filled = get_json(
+        &client,
+        &format!("{private_url}/v1/orders?symbol=SOL-USD&status=filled"),
+        Some(&bob.access_token),
+    )
+    .await?;
+    assert_eq!(filled.0, StatusCode::OK);
+    let filled_orders = filled.1["orders"].as_array().expect("orders");
+    assert_eq!(filled_orders.len(), 1);
+    assert_eq!(filled_orders[0]["order_id"], buy_order_id);
+
+    // A second Alice order verifies SQL keyset pagination against PostgreSQL.
+    let (status, body) = post_json(
+        &client,
+        &orders_url,
+        Some(&alice.access_token),
+        json!({
+            "request_id": "priv-sell-2",
+            "symbol": "SOL-USD",
+            "side": "sell",
+            "price": "2001.00",
+            "quantity": "1.0"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "submit alice sell 2: {body}");
+    let second_sell_order_id = body["order"]["order_id"]
+        .as_str()
+        .expect("second sell order id")
+        .to_string();
+    let second_ack = read_ws_json(&mut alice_read, Duration::from_secs(5)).await?;
+    assert_eq!(second_ack["type"], "ack");
+    assert_eq!(second_ack["request_id"], "priv-sell-2");
+    wait_order(
+        &client,
+        &private_url,
+        &alice.access_token,
+        "SOL-USD",
+        &second_sell_order_id,
+        ("open", "0.0000", "1.0000"),
+    )
+    .await?;
+    let (page_status, page1) = get_json(
+        &client,
+        &format!("{private_url}/v1/orders?symbol=SOL-USD&limit=1"),
+        Some(&alice.access_token),
+    )
+    .await?;
+    assert_eq!(page_status, StatusCode::OK);
+    assert_eq!(page1["orders"].as_array().expect("orders").len(), 1);
+    assert_eq!(page1["orders"][0]["order_id"], sell_order_id);
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("first page cursor")
+        .to_string();
+    let (page_status, page2) = get_json(
+        &client,
+        &format!("{private_url}/v1/orders?symbol=SOL-USD&limit=1&after={cursor}"),
+        Some(&alice.access_token),
+    )
+    .await?;
+    assert_eq!(page_status, StatusCode::OK);
+    assert_eq!(page2["orders"].as_array().expect("orders").len(), 1);
+    assert_eq!(page2["orders"][0]["order_id"], second_sell_order_id);
+    assert!(page2["next_cursor"].is_null());
+
+    // Participant isolation and query errors use the standard REST envelope.
+    let hidden = get_json(
+        &client,
+        &format!("{private_url}/v1/orders/{sell_order_id}?symbol=SOL-USD"),
+        Some(&bob.access_token),
+    )
+    .await?;
+    assert_eq!(hidden.0, StatusCode::NOT_FOUND);
+    assert_eq!(hidden.1["error"]["code"], "order_not_found");
+
+    let unauthorized = get_json(
+        &client,
+        &format!("{private_url}/v1/orders/{sell_order_id}?symbol=SOL-USD"),
+        None,
+    )
+    .await?;
+    assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthorized.1["error"]["code"], "unauthorized");
+
+    let missing_symbol = get_json(
+        &client,
+        &format!("{private_url}/v1/orders/{sell_order_id}"),
+        Some(&alice.access_token),
+    )
+    .await?;
+    assert_eq!(missing_symbol.0, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_symbol.1["error"]["code"], "invalid_request");
+
+    println!("private market-data auth + isolation + reports + history queries ok");
     Ok(())
+}
+
+async fn wait_order(
+    client: &reqwest::Client,
+    private_url: &str,
+    access_token: &str,
+    symbol: &str,
+    order_id: &str,
+    expected: (&str, &str, &str),
+) -> Result<Value, String> {
+    let (status, filled, remaining) = expected;
+    let url = format!("{private_url}/v1/orders/{order_id}?symbol={symbol}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, body) = get_json(client, &url, Some(access_token)).await?;
+        if code == StatusCode::OK
+            && body["status"] == status
+            && body["filled_quantity"] == filled
+            && body["remaining_quantity"] == remaining
+        {
+            return Ok(body);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for order {order_id} projection: {code} {body}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn get_json(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: Option<&str>,
+) -> Result<(StatusCode, Value), String> {
+    let mut request = client.get(url);
+    if let Some(access_token) = access_token {
+        request = request.header("authorization", format!("Bearer {access_token}"));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("GET {url}: {error}"))?;
+    let status = response.status();
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("decode GET {url}: {error}"))?;
+    Ok((status, body))
 }
 
 async fn auth_failures(ws_url: &str) -> Result<(), String> {

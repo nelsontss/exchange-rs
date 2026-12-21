@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use exchange_api::messages::report_message;
-use exchange_domain::{ParticipantId, SymbolSpecs};
+use exchange_domain::{ParticipantId, SymbolSpec, SymbolSpecs};
 use exchange_proto::exchange::v1::PrivateReportEnvelope;
 use tokio::sync::broadcast;
 
@@ -42,6 +42,10 @@ impl Hub {
             idle_timeout: config.idle_timeout,
             slow_queue: config.slow_queue,
         }
+    }
+
+    pub(crate) fn symbol_spec(&self, symbol: &str) -> Option<SymbolSpec> {
+        self.symbols.get(symbol).copied()
     }
 
     /// Allocates a connection id.
@@ -135,6 +139,8 @@ mod tests {
             bind_addr: "127.0.0.1:0".to_string(),
             kafka_brokers: "127.0.0.1:1".to_string(),
             kafka_topic: "private.reports".to_string(),
+            database_url: "postgres://localhost/private_history_test".to_string(),
+            history_group_id: "private-market-data-history-test".to_string(),
             symbols: SymbolSpecs::parse("BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001")
                 .expect("symbols"),
             jwks_url: "http://127.0.0.1:1/.well-known/jwks.json".to_string(),

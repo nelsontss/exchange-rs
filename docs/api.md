@@ -240,7 +240,7 @@ on `order_not_active`.
 | 429 | `rate_limited` | slow down; see `Retry-After` |
 | 500 | `internal_error` | unexpected gateway failure |
 | 503 | `overloaded` | this symbol's mailbox is full; retry |
-| 503 | `service_unavailable` | engine pod, identity service, or JWT key verification unavailable; retry |
+| 503 | `service_unavailable` | engine pod, identity service, private history store, or JWT key verification unavailable; retry |
 | 503 | `stale_epoch` | symbol moved to another pod; retry |
 | 504 | `timeout` | outcome unknown; retry with the same `request_id` |
 
@@ -357,7 +357,12 @@ terminal. A new `request_id` against a terminal order returns
 
 ### 4.4 Query orders
 
-`GET /v1/orders/{order_id}` returns one order object.
+Order query endpoints are served by `private-market-data` and require the
+`read` scope. Only the authenticated participant's own orders are visible;
+another participant's order id returns `404 order_not_found`.
+
+`GET /v1/orders/{order_id}?symbol={symbol}` returns one order object. `symbol`
+is required because order ids are assigned per symbol.
 
 `GET /v1/orders?symbol=&status=&after=&limit=` returns:
 
@@ -365,41 +370,38 @@ terminal. A new `request_id` against a terminal order returns
 { "orders": [ ... ], "next_cursor": "opaque-or-null" }
 ```
 
-- `status`: `open` (matches `open` and `partially_filled`), `filled`,
-  `cancelled`, or omitted for all.
-- `after`: the previous `next_cursor`.
-- `limit`: default 100, maximum 1000.
-- Only the participant's own orders are visible; another participant's order
-  id returns `404`.
-
-### 4.5 Query fills
-
-`GET /v1/fills?symbol=&after=&limit=` returns:
+Order object:
 
 ```json
 {
-  "fills": [
-    {
-      "fill_id": "fill-4254432d555344-12-0",
-      "request_id": "req-001",
-      "order_id": "12",
-      "symbol": "BTC-USD",
-      "price": "100.50",
-      "quantity": "0.5",
-      "side": "buy",
-      "role": "taker",
-      "taker_side": "buy",
-      "ts": "2026-12-14T12:00:00.123456Z"
-    }
-  ],
-  "next_cursor": "opaque-or-null"
+  "order_id": "12",
+  "request_id": "req-001",
+  "symbol": "BTC-USD",
+  "side": "buy",
+  "price": "100.50",
+  "quantity": "1.5",
+  "time_in_force": "gtc",
+  "status": "partially_filled",
+  "filled_quantity": "0.5",
+  "remaining_quantity": "1.0",
+  "created_at": "2026-12-14T12:00:00.123456Z",
+  "updated_at": "2026-12-14T12:00:03.000000Z"
 }
 ```
 
-`side` is the participant's own side; `role` is `maker` or `taker`;
-`taker_side` is the aggressor's side. Counterparty identities are not exposed.
+- `status`: `open` (matches `open` and `partially_filled`), `filled`,
+  `cancelled`, or omitted for all.
+- `symbol`: optional filter on the list endpoint; must be a known symbol.
+- `after`: the previous `next_cursor`; strictly later rows are returned.
+- `limit`: default 100, maximum 1000.
+- Ordering is chronological ascending by `(created_at, symbol, order_id)`;
+  `next_cursor` is `null` when no more rows remain.
+- Missing/invalid query fields return `400 invalid_request`; an unknown
+  `symbol` returns `404 unknown_symbol`.
+- Order state is a projection of private reports and may lag the live private
+  WebSocket by consumer lag. Rejected submits create no order.
 
-### 4.6 Book snapshot
+### 4.5 Book snapshot
 
 `GET /v1/book/{symbol}?depth=20` (scope `read`).
 
@@ -419,7 +421,7 @@ remember its offset; events are also offset-tagged so clients can correlate
 state.
 `depth` defaults to 20 and is capped at 100; each side is truncated to it.
 
-### 4.7 Health
+### 4.6 Health
 
 `GET /v1/health` returns `{"status": "ok", "ts": "..."}` without
 authentication.
@@ -672,14 +674,16 @@ Order finished:
 - The private stream is **live-only**: reports are not retained for a
   disconnected client.
 - On disconnect, reconnect, authenticate, and reconcile with `GET /v1/orders`
-  and `GET /v1/fills` from the last cursor you processed; then consume the live
-  stream. Overlapping and replayed reports are expected because publication is
-  at-least-once under retries/recovery; dedupe by the globally unique
-  `event_id` and `fill_id`. The engine retries each private report until Kafka
-  acknowledges it and only advances checkpoints once private reports through a
-  command are acknowledged, so Kafka outages pause checkpoints instead of
-  dropping reports; persisted queryable report resources will back REST
-  reconciliation in a future slice.
+  from the last cursor you processed; then consume the live stream. Overlapping
+  and replayed reports are expected because publication is at-least-once under
+  retries/recovery; dedupe by the globally unique `event_id` and `fill_id`. The
+  engine retries each private report until Kafka acknowledges it and only
+  advances checkpoints once private reports through a command are
+  acknowledged, so Kafka outages pause checkpoints instead of dropping reports.
+  `private-market-data` projects private reports into PostgreSQL order state
+  (filled/remaining quantities and terminal status) for REST reconciliation;
+  individual historical fills are not persisted as a REST resource (`fill_id`
+  is available on live `fill` reports).
 - Slow consumers (`1013 slow_consumer`) and idle connections (60s without
   client traffic) are closed; reconnect and resynchronize.
 - The stream carries `ack`, `reject` and `cancel_ack` for commands submitted

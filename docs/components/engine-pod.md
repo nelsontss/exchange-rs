@@ -365,8 +365,8 @@ The public Event Projector is an async best-effort Kafka publisher for
   `private_shipped_seq` through `last_seq`, so Kafka outages grow WAL and
   spool instead of dropping unacked private reports. The private WS hub drops
   duplicate/stale live reports by per-`(participant, symbol)` monotonic
-  `(command_seq, report_index)` watermarks; persisted private report resources
-  are a future slice.
+  `(command_seq, report_index)` watermarks; order history is projected into
+  PostgreSQL by `private-market-data`.
 
 ## Public snapshot gRPC
 
@@ -461,5 +461,5 @@ remains best-effort and may drop during Kafka outages.
 - `Clock` injection for deterministic timestamps; `SymbolEngine` wrapper keeps
   matching-engine coupling inside engine-pod only.
 - Planned: `(participant, request_id)` idempotency/outcome table in WAL/
-  checkpoint, epoch/lease fencing and persisted private report resources,
-  gateway query endpoints, WAL locking/preallocation/streaming recovery.
+  checkpoint, epoch/lease fencing, WAL locking/preallocation/streaming
+  recovery.

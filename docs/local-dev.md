@@ -26,7 +26,7 @@ optional `market-simulator` demo bots.
 | `engine-pod` | `Dockerfile` target `engine-pod` (profile `app`) or `dev.sh pod` | `127.0.0.1:50051` | pod (containerized or host Cargo) |
 | `order-gateway` | `Dockerfile` target `order-gateway` (profile `app`) or `dev.sh gateway` | `127.0.0.1:8081` | REST submit/cancel/health scaffold |
 | `market-data` | `Dockerfile` target `market-data` (profile `app`) or `dev.sh market-data` | `127.0.0.1:8082` | public REST book snapshot + live-only WS |
-| `private-market-data` | `Dockerfile` target `private-market-data` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated live private reports WS |
+| `private-market-data` | `Dockerfile` target `private-market-data` (profile `app`) or `dev.sh private-data` | `127.0.0.1:8083` | authenticated private WS + REST order history queries |
 | `market-simulator` | `Dockerfile` target `market-simulator` (profile `app`) or `dev.sh simulator` | outbound only | demo venue/spread/flow bots through OAuth + gateway |
 
 The pod uses the real Kafka producer/consumer client paths (`acks=all`,
@@ -200,6 +200,25 @@ messages. Invalid/expired/missing-scope tokens close `4401`; missing auth within
 auth_unavailable`. See
 [components/private-market-data.md](components/private-market-data.md).
 
+### Query projected orders
+
+`private-market-data` also projects `private.reports` into PostgreSQL
+schema `private_history` (table `orders`) with a durable Kafka consumer and exposes
+authenticated order queries on the same host/port:
+
+```sh
+curl -sS "http://127.0.0.1:8083/v1/orders/{order_id}?symbol=BTC-USD" \
+  -H "authorization: Bearer $TOKEN"
+
+curl -sS "http://127.0.0.1:8083/v1/orders?symbol=BTC-USD&status=open&limit=100" \
+  -H "authorization: Bearer $TOKEN"
+```
+
+Queries require `read` scope and only return the caller's own orders. The
+history consumer uses stable group `PRIVATE_DATA_HISTORY_GROUP_ID` and commits
+Kafka offsets after each PostgreSQL transaction; `GET /v1/fills` is not part
+of the contract.
+
 ## Market simulator
 
 With PostgreSQL, identity, engine-pod, gateway and (optionally) market-data
@@ -231,7 +250,7 @@ feeds are optional demo inputs and may be blocked/rate-limited; see
 
 ## What you can inspect
 
-- **Identity database:** `postgres://exchange:exchange@127.0.0.1:55432/identity`
+- **Identity/private-history PostgreSQL:** `postgres://exchange:exchange@127.0.0.1:55432/identity` (identity tables in `public`; private order history in schema `private_history`)
   (users and hashed refresh-token sessions).
 - **Kafka topics:** `http://127.0.0.1:8080` (Kafka UI). Records are binary
   protobuf/WAL frames, so keys and offsets are visible but payloads are raw
@@ -356,6 +375,8 @@ Host-run private market-data defaults:
 | `PRIVATE_DATA_ADDR` | `127.0.0.1:8083` |
 | `PRIVATE_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` |
 | `PRIVATE_DATA_KAFKA_TOPIC` | `private.reports` |
+| `PRIVATE_DATA_DATABASE_URL` | `postgres://exchange:exchange@127.0.0.1:55432/identity` |
+| `PRIVATE_DATA_HISTORY_GROUP_ID` | `private-market-data-history` |
 | `PRIVATE_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` |
 | `PRIVATE_DATA_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` |
 | `PRIVATE_DATA_JWT_ISSUER` | `http://127.0.0.1:8084` |
@@ -405,8 +426,8 @@ This starts PostgreSQL, Kafka, S3, Kafka UI, the initialized topics/bucket,
 Use `docker compose --profile app logs -f identity engine-pod order-gateway
 market-data private-market-data market-simulator` for application logs. The pod container
 persists WAL in `engine-pod-data`; identity persists its signing key in
-`identity-data`; users/refresh tokens live in the `postgres-data` volume;
-checkpoints still go to the S3 service. `docker compose --profile app down`
+`identity-data`; users/refresh tokens and private order history live in the
+`postgres-data` volume; checkpoints still go to the S3 service. `docker compose --profile app down`
 stops the stack; add `-v` (or run `./scripts/dev.sh reset`) to wipe volumes and
 `.dev/`.
 

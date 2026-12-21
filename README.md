@@ -16,11 +16,12 @@ issuance), Ed25519 JWT/JWKS, refresh rotation and logout backed by PostgreSQL. `
 consumes `market.events`, lazily seeds per-symbol L2 books from engine-pod gRPC
 snapshots for `GET /v1/book/{symbol}`, and streams live-only public updates on
 `/v1/ws/market` without authentication. `private-market-data` consumes
-`private.reports` and serves live-only participant-scoped execution reports on
-`/v1/ws/private` authenticated by those JWTs. `market-simulator` optionally
+`private.reports` with a live WebSocket consumer and a durable PostgreSQL order
+history consumer; it serves live-only participant-scoped execution reports on
+`/v1/ws/private` and authenticated `GET /v1/orders*` history queries. `market-simulator` optionally
 generates demo activity (external Binance/Coinbase-anchored venue bots, spread
 bots and IOC flow bots over the same OAuth + gateway APIs, with synthetic
-fallback). Pod selection, persisted report queries and the other apps are
+fallback). Pod selection, fills history and the other apps are
 still future work.
 
 For local development with Kafka, S3-compatible checkpoints, PostgreSQL and
@@ -51,7 +52,7 @@ apps/
                      (implementation reference: apps/identity/README.md)
   market-data/       public Kafka consumer, lazy REST book snapshots + live WS
                      (implementation reference: apps/market-data/README.md)
-  private-market-data/ private.reports consumer + authenticated private WS
+  private-market-data/ private.reports consumers + private WS + PostgreSQL order history/REST
                      (implementation reference: apps/private-market-data/README.md)
   market-simulator/  demo venue/spread/flow bots using OAuth + gateway
                      (implementation reference: apps/market-simulator/README.md)

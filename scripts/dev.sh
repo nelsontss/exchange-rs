@@ -64,6 +64,8 @@ Host private-data defaults:
   PRIVATE_DATA_ADDR=127.0.0.1:8083
   PRIVATE_DATA_KAFKA_BROKERS=127.0.0.1:9092
   PRIVATE_DATA_KAFKA_TOPIC=private.reports
+  PRIVATE_DATA_DATABASE_URL=postgres://exchange:exchange@127.0.0.1:55432/identity
+  PRIVATE_DATA_HISTORY_GROUP_ID=private-market-data-history
   PRIVATE_DATA_JWKS_URL=http://127.0.0.1:8084/.well-known/jwks.json
   PRIVATE_DATA_JWT_ISSUER=http://127.0.0.1:8084
 EOF
@@ -142,6 +144,8 @@ configure_private_data_env() {
   export PRIVATE_DATA_ADDR="${PRIVATE_DATA_ADDR:-127.0.0.1:8083}"
   export PRIVATE_DATA_KAFKA_BROKERS="${PRIVATE_DATA_KAFKA_BROKERS:-127.0.0.1:9092}"
   export PRIVATE_DATA_KAFKA_TOPIC="${PRIVATE_DATA_KAFKA_TOPIC:-private.reports}"
+  export PRIVATE_DATA_DATABASE_URL="${PRIVATE_DATA_DATABASE_URL:-postgres://exchange:exchange@127.0.0.1:55432/identity}"
+  export PRIVATE_DATA_HISTORY_GROUP_ID="${PRIVATE_DATA_HISTORY_GROUP_ID:-private-market-data-history}"
   export PRIVATE_DATA_SYMBOLS="${PRIVATE_DATA_SYMBOLS:-BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001}"
   export PRIVATE_DATA_JWKS_URL="${PRIVATE_DATA_JWKS_URL:-http://127.0.0.1:8084/.well-known/jwks.json}"
   export PRIVATE_DATA_JWT_ISSUER="${PRIVATE_DATA_JWT_ISSUER:-http://127.0.0.1:8084}"

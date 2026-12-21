@@ -1,14 +1,15 @@
 # Order gateway — architectural internals
 
-Status: basic REST scaffold implemented in `apps/order-gateway` (`POST
-/v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`) with Bearer
-JWT verification (`exchange-auth`) and `trade` scope enforcement. Identity is a
-separate service (`identity`); private WS is implemented separately in
-`private-market-data`. Control-plane symbol/placement cache, pod
-selection/epochs, presence-based report routing, query endpoints, idempotency
-and rate limits are future work. Client contract: [../api.md](../api.md). This
-document covers the gateway's runtime architecture, boundaries and
-event/report topology.
+Status: basic REST command scaffold implemented in `apps/order-gateway`
+(`POST /v1/orders`, `POST /v1/orders/{order_id}/cancel`, `GET /v1/health`) with
+Bearer JWT verification (`exchange-auth`) and `trade` scope enforcement.
+Identity is a separate service (`identity`); private WS and REST order history
+queries (`GET /v1/orders*`) are implemented separately in
+`private-market-data`, away from the command ack path. Control-plane
+symbol/placement cache, pod selection/epochs, presence-based report routing,
+idempotency and rate limits are future work. Client contract:
+[../api.md](../api.md). This document covers the gateway's runtime
+architecture, boundaries and event/report topology.
 
 ## Role and boundary
 
@@ -18,7 +19,7 @@ The order gateway is the stateless edge for trading:
 flowchart LR
     C["Trading clients / bots"] -->|"REST + Bearer JWT (TLS)"| G["Order gateway replica(s)"]
     C -->|"register / login"| IDP["Identity provider"]
-    C -->|"private WS · JWT (TLS)"| PWS["Private market-data service"]
+    C <-->|"private WS + REST order queries · JWT (TLS)"| PWS["Private market-data service"]
     IDP -.->|"JWKS (cached)"| G
     IDP -.->|"JWKS (cached)"| PWS
 
@@ -151,10 +152,12 @@ Reports are a Kafka projection, not an RPC return stream:
 `private.reports` is a durable transport, but the client's private stream is
 **live-only**: reconnect does not replay missed Kafka records as a guaranteed
 resume stream. On connect, client authenticates, reconciles via
-`GET /v1/orders` and `GET /v1/fills` from its last cursor, then consumes live
-reports. Duplicate/overlapping reports are expected and deduped by `event_id`/
+`GET /v1/orders` (served by `private-market-data` from its PostgreSQL order
+projection) from the last cursor you processed, then consume live reports.
+Duplicate/overlapping reports are expected and deduped by `event_id`/
 `fill_id`. Fills may arrive before the REST `201`; correlate by `request_id`
-then `order_id`.
+then `order_id`. Individual historical fills are not a persisted REST resource;
+the order resource exposes filled/remaining aggregate state.
 
 ## Backpressure and failure model
 
@@ -180,9 +183,11 @@ then `order_id`.
   conversion with temporary symbol config, pod outcome/error mapping, lazy gRPC
   channel.
 - Not yet implemented: control-plane symbol/place watch, pod/symbol routing,
-  REST query endpoints, request-id idempotency storage, rate limits, epoch
-  fencing. Private WS is implemented as the separate `private-market-data` app;
-  presence-based report routing is future.
+  request-id idempotency storage, rate limits, epoch fencing. Private WS and
+  REST order queries are implemented in the separate `private-market-data` app,
+  which owns the PostgreSQL order read model; the gateway has no database
+  dependency and stays off the query path. Presence-based report routing is
+  future.
 - Private WS is implemented in `private-market-data` consuming
   `private.reports`; a future report-router/presence architecture can replace
   its per-replica fan-out.

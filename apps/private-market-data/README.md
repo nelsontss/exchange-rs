@@ -1,9 +1,11 @@
 # private-market-data
 
 Authenticated private execution-report service: consumes Kafka `private.reports`,
-routes each report only to connections authenticated for that participant, and
-serves a live-only WebSocket at `/v1/ws/private`. Architecture rationale lives
-in [../../docs/components/private-market-data.md](../../docs/components/private-market-data.md);
+routes each report only to connections authenticated for that participant,
+serves a live-only WebSocket at `/v1/ws/private`, and projects durable order
+state into PostgreSQL for authenticated REST order queries (`GET /v1/orders*`).
+Architecture rationale lives in
+[../../docs/components/private-market-data.md](../../docs/components/private-market-data.md);
 client contract is in [../../docs/api.md](../../docs/api.md).
 
 The service never consumes public `market.events`, never exposes order entry and
@@ -12,18 +14,26 @@ negotiates no presence/control-plane state in this slice.
 ## Layout
 
 ```text
-apps/private-market-data/src/
-  main.rs                 tracing, config, JwksTokenVerifier, Kafka consumer, axum server
-  lib.rs                  module wiring + public startup helpers
-  config.rs               env config defaults/validation
-  hub.rs                  participant -> broadcast sender + connection ids
-  api/
-    mod.rs                AppState + router (/v1/ws/private, /v1/health)
-    http.rs               GET /v1/health
-    ws.rs                 auth handshake, post-auth ops, session event handling
-  ingest/
-    mod.rs
-    kafka.rs              always-on private.reports consumer at end offsets
+apps/private-market-data/
+  migrations/
+    0001_private_history.sql  private_history.orders schema + list index
+  src/
+    main.rs                 tracing, config, PostgreSQL init, Kafka consumers, axum server
+    lib.rs                  module wiring + public startup helpers
+    config.rs               env config defaults/validation
+    hub.rs                  participant -> broadcast sender + connection ids
+    store.rs                migrations + idempotent order projection + order queries
+    api/
+      mod.rs                AppState + router (ws, health, GET /v1/orders*)
+      auth.rs               Bearer JWT + read scope checks
+      error.rs              REST error envelope
+      http.rs               GET /v1/health
+      orders.rs             GET /v1/orders and /v1/orders/{order_id}
+      ws.rs                 auth handshake, post-auth ops, session event handling
+    ingest/
+      mod.rs
+      kafka.rs              live private.reports consumer at end offsets
+      history.rs            durable consumer -> PostgreSQL orders (commit after tx)
 ```
 
 Shared JSON message formatting (`exchange_api::messages`), WebSocket session
@@ -42,6 +52,8 @@ path.
 | `PRIVATE_DATA_ADDR` | `127.0.0.1:8083` | HTTP/WebSocket listen address |
 | `PRIVATE_DATA_KAFKA_BROKERS` | `127.0.0.1:9092` | Kafka brokers |
 | `PRIVATE_DATA_KAFKA_TOPIC` | `private.reports` | private report topic |
+| `PRIVATE_DATA_DATABASE_URL` | `postgres://exchange:exchange@127.0.0.1:55432/identity` | PostgreSQL URL; creates/uses schema `private_history` |
+| `PRIVATE_DATA_HISTORY_GROUP_ID` | `private-market-data-history` | stable Kafka consumer group for order history projection |
 | `PRIVATE_DATA_SYMBOLS` | `BTC-USD:0.01:0.0001,ETH-USD:0.01:0.0001` | temporary `SYMBOL:TICK:LOT` metadata |
 | `PRIVATE_DATA_JWKS_URL` | `http://127.0.0.1:8084/.well-known/jwks.json` | identity JWKS endpoint (keys cached) |
 | `PRIVATE_DATA_JWT_ISSUER` | `http://127.0.0.1:8084` | expected JWT `iss` |
@@ -74,19 +86,46 @@ Server replies:
   participant from JWT `sub` (all symbols, multiple connections allowed).
 - Supported post-auth client ops: `ping` → `pong`. Other ops return an `error`.
 - Slow consumers (broadcast lag past `PRIVATE_DATA_SLOW_QUEUE` or a blocked write) close `1013 slow_consumer`.
-- Live-only: no replay or buffering for disconnected clients; persisted report
-  REST reconciliation is future work.
+- Live-only: no replay or buffering for disconnected clients; reconnects can
+  reconcile current order state through `GET /v1/orders*`.
 
 Report JSON messages cover `ack`, `reject`, `cancel_ack`, `fill` and `done` as
 specified in [../../docs/api.md](../../docs/api.md).
 
+## REST order queries
+
+Both endpoints require Bearer JWT `read` scope and expose only the caller's own
+orders (`sub`):
+
+- `GET /v1/orders/{order_id}?symbol=SYMBOL` — one order object; `symbol` is
+  required because order ids are per-symbol.
+- `GET /v1/orders?symbol=&status=&after=&limit=` — chronological ascending
+  list with opaque keyset cursor; status `open` matches `open` and
+  `partially_filled`; default limit 100, max 1000.
+
+Order state is materialized from `private.reports`: Ack inserts an open order,
+Fill updates filled/remaining aggregates, CancelAck marks cancelled, and Done
+sets terminal status/authoritative quantities. Updates are guarded by
+`(command_seq, report_index)` so replay is idempotent. Only `orders` is stored;
+fills/raw events are not persisted, so there is no `/v1/fills` endpoint.
+
 ## Kafka and multi-replica behavior
 
-On boot the service manually assigns all `private.reports` partitions at their
-current end offsets (unique consumer group per process, no offset commits).
-Reports are routed to local authenticated connections only; every replica reads
-the full private topic and filters by participant. A future report-router /
-presence architecture can avoid the duplicated read fan-out.
+Two consumers read `private.reports`:
+
+- The live WebSocket consumer manually assigns all partitions at their current
+  end offsets (unique consumer group per process, no offset commits). Reports
+  are routed to local authenticated connections only; every replica reads the
+  full topic and filters by participant.
+- The history consumer uses a stable group (`PRIVATE_DATA_HISTORY_GROUP_ID`),
+  starts at `earliest` for a new group, applies each report to PostgreSQL in a
+  transaction, and commits the Kafka offset synchronously only after the DB
+  transaction commits. DB errors retry the current record without committing;
+  malformed reports are logged/skipped. Multiple replicas share the group and
+  divide partitions.
+
+A future report-router/presence architecture can avoid the duplicated live
+fan-out.
 
 ## Local dev
 

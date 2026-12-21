@@ -61,7 +61,7 @@ apps/                 deployable binaries (one process per app)
   order-gateway/      REST submit/cancel/health edge over engine-pod gRPC
   identity/           PostgreSQL users, Argon2id login, JWT/JWKS, refresh/logout
   market-data/        public-only market.events consumer + REST snapshot + live WS
-  private-market-data/ private.reports consumer + authenticated private WS
+  private-market-data/ private.reports consumers + private WS + PostgreSQL order history/REST
   market-simulator/   demo OAuth/gateway bots: Binance/Coinbase venue quotes,
                       spread ladders, IOC flow, synthetic fallback
 tests/
@@ -161,18 +161,26 @@ tick rounding; active orders keyed by `(symbol, order_id)` with periodic
 max-age refresh and graceful-shutdown cancel. No engine/WAL/Kafka direct
 access; no balances/risk.
 `private-market-data` consumes `private.reports` (upstream at-least-once from
-engine-pod's spool/projector) at current end offsets and serves authenticated
-`/v1/ws/private`: the `auth` frame carries a JWT verified offline via
-`exchange-auth` against cached identity JWKS (`read` scope required; JWT
-expiry checked at handshake only), resolving participant from `sub`; `auth_ok`
-after 4401/4408 failure handling, participant-only routing via per-participant
-bounded broadcast channels with per-symbol `(command_seq, report_index)`
-dedupe watermarks while connected, slow-consumer close `1013`, and live-only
-reports (a restarted service starts at end offsets, so persisted report
-resources remain future work). Public `market-data` stays unauthenticated. Password
-reset/email, key rotation, MFA/OIDC, idempotency table, pod selection,
-presence-based report routing, persisted report REST resources and epoch
-fencing are still future work. Public/private JSON message formatting and
+engine-pod's spool/projector) with two consumers and serves authenticated
+`/v1/ws/private` plus REST order history: the live consumer reads at current end
+offsets and routes reports via per-participant bounded broadcast channels with
+per-symbol `(command_seq, report_index)` dedupe watermarks (JWT `read` at
+handshake, resolving participant from `sub`, slow-consumer close `1013`,
+live-only); a separate durable history consumer uses a stable consumer group
+(`PRIVATE_DATA_HISTORY_GROUP_ID`, earliest reset), applies each report to
+PostgreSQL in a transaction, commits offsets after DB commit, and projects only
+`private_history.orders` (Ack/Fill/CancelAck/Done aggregate order state guarded
+by monotonic `(command_seq, report_index)`; Reject ignored; no fills/raw tables).
+REST `GET /v1/orders/{order_id}?symbol=...` and
+`GET /v1/orders?symbol=&status=&after=&limit=` are served by
+`private-market-data` with JWT `read` scope, participant isolation, opaque
+cursors and symbol formatting; schema migrations live in
+`apps/private-market-data/migrations/`. `GET /v1/fills` is not part of the
+contract. `order-gateway` remains command-only with no database dependency.
+Public `market-data` stays unauthenticated. Password reset/email, key
+rotation, MFA/OIDC, idempotency table, pod selection, presence-based report
+routing, optional fills-history persistence and epoch fencing are still future
+work. Public/private JSON message formatting and
 shared WebSocket transport (`WsSession`, cancellation/queue/broadcast outbound,
 write/idle timeouts) live in `exchange-api`; JWT claims/scopes/JWKS
 verification live in `exchange-auth`; decimal/symbol specs live in

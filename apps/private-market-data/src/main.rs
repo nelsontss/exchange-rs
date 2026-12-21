@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use exchange_auth::{JwksTokenVerifier, VerifierConfig};
-use private_market_data::{Hub, PrivateDataConfig, router, start_kafka_consumer};
+use private_market_data::{
+    Hub, PrivateDataConfig, PrivateHistoryStore, router, start_history_consumer,
+    start_kafka_consumer,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,9 +18,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             leeway_secs: config.jwt_leeway_seconds,
         },
     )?);
+    let history = Arc::new(PrivateHistoryStore::connect_and_migrate(&config.database_url).await?);
     let hub = Arc::new(Hub::new(&config));
     let consumer = start_kafka_consumer(&config, hub.clone()).await?;
-    let app = router(hub, verifier);
+    let history_consumer = start_history_consumer(&config, history.clone()).await?;
+    let app = router(hub, verifier, history);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     let addr = listener.local_addr()?;
     tracing::info!(
@@ -31,5 +36,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     consumer.abort();
+    history_consumer.abort();
     Ok(())
 }

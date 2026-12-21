@@ -223,6 +223,7 @@ services:
     environment:
       PRIVATE_DATA_ADDR: 0.0.0.0:8083
       PRIVATE_DATA_KAFKA_BROKERS: kafka:29092
+      PRIVATE_DATA_DATABASE_URL: postgres://exchange:exchange@postgres:5432/identity
       PRIVATE_DATA_JWKS_URL: http://identity:8084/.well-known/jwks.json
       PRIVATE_DATA_JWT_ISSUER: http://identity:8084
     ports:
@@ -230,6 +231,8 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       identity:
         condition: service_healthy
 

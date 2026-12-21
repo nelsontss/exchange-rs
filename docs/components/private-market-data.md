@@ -2,8 +2,9 @@
 
 Status: implemented in `apps/private-market-data` (live-only JWT-authenticated
 `/v1/ws/private` over Kafka `private.reports`, verified offline via
-`exchange-auth` + cached identity JWKS). Persisted report queries/REST
-reconciliation and presence-based report routing are future work.
+`exchange-auth` + cached identity JWKS, plus a durable PostgreSQL order-history
+consumer and authenticated REST order queries). Presence-based report routing
+and fills-history persistence are future work.
 
 ## Boundaries and responsibility
 
@@ -14,7 +15,10 @@ public `market-data` service and order entry:
 - verifies a client's Bearer JWT (`read` scope) and resolves its `sub` to one
   `ParticipantId`,
 - routes reports only to authenticated connections for that participant,
-- serves the private WebSocket JSON protocol from [../../docs/api.md](../../docs/api.md),
+- projects private reports idempotently into PostgreSQL order state for REST
+  reconciliation,
+- serves the private WebSocket JSON protocol and REST order queries from
+  [../../docs/api.md](../../docs/api.md),
 - never consumes `market.events`, never serves public snapshots and never sends
   commands to engine pods.
 
@@ -28,11 +32,15 @@ flowchart TB
     end
 
     subgraph SVC["private-market-data process"]
-        MAIN["main.rs<br/>config + JwksTokenVerifier + axum server"]
-        ING["ingest/kafka.rs<br/>all partitions assigned at end offsets"]
+        MAIN["main.rs<br/>config + JwksTokenVerifier + PostgreSQL init + axum server"]
+        ING["ingest/kafka.rs<br/>live consumer: all partitions at end offsets"]
+        HIST["ingest/history.rs<br/>history consumer: stable group, earliest"]
+        STORE["store.rs<br/>idempotent order projection + SQLx queries"]
+        PG[("PostgreSQL<br/>private_history.orders")]
         HUB["hub.rs<br/>participant → broadcast sender<br/>+ connection ids"]
-        API["api/<br/>router + http health + ws"]
+        API["api/<br/>router: ws, health + GET /v1/orders*"]
         WS["api/ws.rs<br/>auth handshake + op handling"]
+        ORDERS["api/orders.rs<br/>JWT read scope + cursors + formatting"]
         MSG["exchange_api::messages<br/>PrivateReportEnvelope → JSON"]
         SESS["exchange_api::ws<br/>WsSession / broadcast or mpsc outbound"]
         AUTH["exchange-auth<br/>JwksTokenVerifier / JWKS cache"]
@@ -43,11 +51,18 @@ flowchart TB
     end
 
     MAIN --> ING
+    MAIN --> HIST
     MAIN --> API
     MAIN --> AUTH
     ING -->|"decode PrivateReportEnvelope"| HUB
+    HIST -->|"apply_report tx + commit offset"| STORE
+    STORE --> PG
     C -->|"WSS /v1/ws/private<br/>auth + ping/pong"| API
+    C -->|"REST GET /v1/orders*<br/>Bearer JWT"| API
     API --> WS
+    API --> ORDERS
+    ORDERS -->|"verify(token) read scope"| AUTH
+    ORDERS -->|"find/list orders"| STORE
     WS -->|"verify(token)"| AUTH
     WS -->|"after auth: register(participant, conn_id)"| HUB
     HUB -->|"broadcast per participant<br/>serialize once via exchange_api"| CONN
@@ -101,23 +116,98 @@ flowchart TB
 
 ## Kafka consumption
 
-- Manual assignment to all partitions of `PRIVATE_DATA_KAFKA_TOPIC`
-  (`private.reports`) at their current high watermark on boot; unique consumer
-  group id per process, `enable.auto.commit=false`, no offset commits.
-- Consumer starts before the HTTP listener accepts traffic.
-- Every replica reads the full private topic and filters locally by
-  participant. Streams are live-only: there is no replay for
-  disconnected/unauthenticated clients, and a service that boots after reports
-  were published starts at current end offsets and does not see those earlier
-  reports. Upstream engine-pod publication is at-least-once to
-  `private.reports`: it retries the current report until Kafka acknowledges it
-  and gates checkpoints/WAL trimming on private acknowledgement.
-- Within a running process, duplicate/stale reports are filtered by the hub
-  watermarks before broadcast. Across restarts/reconnects the watermarks reset;
-  Kafka replay/retry can still repeat reports, so the client dedupe contract is
-  by globally unique `event_id` and `fill_id`.
-- Ordering per participant/symbol follows Kafka key `participant:symbol`
-  partitioning; there is no global ordering across symbols.
+Two independent consumers read `PRIVATE_DATA_KAFKA_TOPIC` (`private.reports`):
+
+1. **Live WebSocket consumer** (`ingest/kafka.rs`)
+   - Manual assignment to all partitions at their current high watermark on
+     boot; unique consumer group id per process, `enable.auto.commit=false`, no
+     offset commits.
+   - Consumer starts before the HTTP listener accepts traffic.
+   - Every replica reads the full private topic and filters locally by
+     participant. Streams are live-only: there is no replay for
+     disconnected/unauthenticated clients, and a service that boots after
+     reports were published starts at current end offsets and does not see
+     those earlier reports.
+   - Within a running process, duplicate/stale reports are filtered by the hub
+     watermarks before broadcast.
+
+2. **Durable order-history consumer** (`ingest/history.rs`)
+   - Subscribes with a stable consumer group
+     (`PRIVATE_DATA_HISTORY_GROUP_ID`, default `private-market-data-history`),
+     `enable.auto.commit=false`, `enable.auto.offset.store=false`,
+     `auto.offset.reset=earliest`.
+   - Multiple replicas share the group and divide partitions; each record is
+     applied to PostgreSQL in a transaction and its Kafka offset is committed
+     with `CommitMode::Sync` only after the transaction commits.
+   - Database errors retry the current record with backoff without committing
+     the offset, so Kafka lag grows instead of dropping reports.
+   - Malformed/undecodable records and structurally invalid reports are logged
+     and skipped (offset committed) so they cannot poison the consumer.
+   - Starting a new group with `earliest` backfills retained
+     `private.reports`; retention gaps can leave holes until a future rebuild
+     from Kafka/archive.
+   - It is independent from the live WebSocket consumer; a PostgreSQL outage
+     stalls history projection and query freshness but does not block live WS
+     delivery.
+
+Upstream engine-pod publication is at-least-once to `private.reports`: it
+retries the current report until Kafka acknowledges it and gates checkpoints/WAL
+trimming on private acknowledgement. Ordering per participant/symbol follows
+Kafka key `participant:symbol` partitioning; there is no global ordering across
+symbols.
+
+## PostgreSQL order history
+
+Schema migrations live under `apps/private-market-data/migrations/` and are
+applied idempotently on startup (`sqlx::raw_sql`) into schema `private_history`.
+The only table is `private_history.orders`:
+
+```text
+private_history.orders
+  participant_id, symbol, order_id (primary key)
+  request_id, side, price_ticks, quantity_lots, time_in_force
+  status, filled_lots, remaining_lots
+  created_ts_micros, updated_ts_micros
+  last_command_seq, last_report_index
+```
+
+Materialization rules (one transaction per report):
+
+- `Ack`: insert order (`status=open`, `filled=0`, `remaining=quantity`) with
+  `ON CONFLICT DO NOTHING`.
+- `Fill`: increment the parent order's fill aggregates using the report's
+  quantity; status becomes `partially_filled`, or `filled` when remaining
+  reaches zero. No fills table is stored.
+- `CancelAck`: mark the order `cancelled` and compute remaining from filled.
+- `Done`: set terminal status (`filled`/`cancelled`) and authoritative
+  filled/remaining quantities.
+- `Reject`: no materialized change (no order resource).
+- Every update is guarded by strictly increasing `(command_seq, report_index)`,
+  so duplicate/replayed reports cannot double-apply or regress state.
+- Individual fills and raw private reports are not persisted; `GET /v1/fills`
+  is not part of the contract. `fill_id` remains in live WS `fill` messages for
+  client correlation/dedupe.
+
+## REST order queries
+
+Served by the same Axum router and `exchange-auth` verifier as the WebSocket,
+requiring `read` scope:
+
+- `GET /v1/orders/{order_id}?symbol={symbol}` — one order; `symbol` is required
+  because order ids are per-symbol; another participant's order returns
+  `404 order_not_found`.
+- `GET /v1/orders?symbol=&status=&after=&limit=` — participant-scoped list;
+  chronological ascending by `(created_at, symbol, order_id)`; opaque keyset
+  cursor; status `open` includes `partially_filled`; default limit 100, max
+  1000.
+- Prices/quantities are formatted from ticks/lots using `PRIVATE_DATA_SYMBOLS`;
+  timestamps are RFC3339 UTC from `ts_micros`; the standard error envelope is
+  used (`400 invalid_request`, `401 unauthorized`, `403 forbidden`,
+  `404 order_not_found`/`unknown_symbol`, `503 service_unavailable` if
+  PostgreSQL is unavailable).
+- Queries read committed PostgreSQL state and may trail the live WS by
+  projection/consumer lag; owner isolation comes from the JWT `sub` predicate,
+  never a request parameter.
 
 ## WebSocket behavior and backpressure
 
@@ -149,17 +239,20 @@ flowchart TB
 | Invalid/expired token or missing `read` scope | close `4401 unauthorized` |
 | No auth within timeout | close `4408 auth_timeout` |
 | JWKS unavailable with no cached keys | close `1013 auth_unavailable` |
-| Kafka down/lagging at boot | startup fails; if running, consumer lag delays reports |
+| Kafka down/lagging at boot | startup fails; if running, consumer lag delays reports and history projection |
 | Upstream private publish failure | engine-pod retries the current report and pauses checkpoints/WAL trimming; reports arrive once Kafka recovers |
-| Malformed/unknown report | logged and dropped; service continues |
-| Duplicate/stale report | dropped by per-`(participant, symbol)` `(command_seq, report_index)` watermark |
+| Malformed/unknown report | live WS drops it; history logs and skips the record; service continues |
+| Duplicate/stale report | live WS drops via `(command_seq, report_index)` watermark; history projection is idempotent via monotonic order guards |
+| PostgreSQL unavailable at startup | `private-market-data` fails startup after reporting the DB error |
+| PostgreSQL unavailable while running | history consumer retries current record without committing; REST queries return `503 service_unavailable`; live WS routing continues |
 | Slow WebSocket client | broadcast receiver lags or write blocks → close `1013 slow_consumer` |
-| Client disconnect | connection removed; live-only reports not replayed |
-| Private service restart | existing sockets disconnect; clients reconnect/auth and reconcile via future REST report resources |
+| Client disconnect | connection removed; live-only reports not replayed; reconnect and reconcile via `GET /v1/orders` |
+| Private service restart | existing sockets disconnect; history resumes from committed consumer offsets; clients reconnect/auth and reconcile via `GET /v1/orders` |
 
 ## Future work
 
 - Token expiry mid-connection/re-auth policy, key rotation, and identity HA.
-- Persist private reports as queryable resources for REST reconciliation.
+- Optional fills/trade history persistence if clients later need per-fill REST
+  reconciliation.
 - Presence/report-router architecture to avoid per-replica full-topic fan-out.
 - Optional per-participant symbol filters and rate limits.
