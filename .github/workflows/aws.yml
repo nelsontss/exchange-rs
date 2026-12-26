@@ -1,0 +1,73 @@
+name: AWS exchange
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-exchange
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (vars.AWS_EXCHANGE_ROLE != '' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ROLE: ${{ vars.AWS_EXCHANGE_ROLE }}
+      BUCKET: ${{ vars.AWS_EXCHANGE_BUCKET }}
+      RELEASE: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REVISION }}
+      - name: Build ARM64 release
+        run: deploy/aws/bundle.sh
+      - name: Check CloudShell configuration
+        run: |
+          if [[ -z "$ROLE" && -z "$BUCKET" ]]; then
+            echo "ARM64 bundle validated. Deployment skipped until CloudShell setup is complete." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -z "$ROLE" || -z "$BUCKET" ]]; then
+            echo "::error::Set both AWS_EXCHANGE_ROLE and AWS_EXCHANGE_BUCKET"
+            exit 1
+          fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.ROLE != ''
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: us-east-1
+      - name: Publish and verify the live order book
+        if: env.ROLE != ''
+        run: |
+          set -euo pipefail
+          if [[ $(git ls-remote origin refs/heads/main | cut -f1) != "$REVISION" ]]; then
+            echo "::error::Revision superseded. Run from current main."
+            exit 1
+          fi
+          aws s3 cp bundle.tgz "s3://$BUCKET/release/bundle.tgz" --only-show-errors
+          printf '%s %s\n' "$RELEASE" "$(sha256sum bundle.tgz | cut -d' ' -f1)" >current
+          aws s3 cp current "s3://$BUCKET/release/current"
+          for i in {1..60}; do
+            if aws s3 cp "s3://$BUCKET/status" status --only-show-errors 2>/dev/null &&
+               read -r deployed url <status && [[ "$deployed" == "$RELEASE" && "$url" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]; then
+              curl -fsS --max-time 12 "$url/v1/book/BTC-USD" | jq -e '.symbol == "BTC-USD"' >/dev/null
+              echo "[Open the exchange]($url/trade/BTC-USD)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::No healthy release reported by the VM within 15 minutes"
+          exit 1

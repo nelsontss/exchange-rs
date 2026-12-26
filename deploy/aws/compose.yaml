@@ -1,0 +1,14 @@
+services:
+  kafka:
+    healthcheck:
+      interval: 30s
+      start_interval: 5s
+      start_period: 60s
+    environment:
+      KAFKA_LOG_SEGMENT_BYTES: "33554432"
+  market-simulator:
+    environment:
+      MARKET_SIM_TICK_MS: "5000"
+      MARKET_SIM_FLOW_MS: "10000"
+      MARKET_SIM_REPRICE_MS: "10000"
+      MARKET_SIM_MAX_ORDER_AGE_MS: "60000"

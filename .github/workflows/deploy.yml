@@ -19,8 +19,8 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (vars.SSH_AUTO_DEPLOY == 'true' && github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
@@ -34,16 +34,11 @@ jobs:
           set -euo pipefail
           : "${DEPLOY_HOST:?set the DEPLOY_HOST repository secret}"
           : "${DEPLOY_SSH_KEY:?set the DEPLOY_SSH_KEY repository secret}"
-          port="${DEPLOY_PORT:-22}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
-            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            echo "DEPLOY_KNOWN_HOSTS not set; trusting host keys from ssh-keyscan" >&2
-            ssh-keyscan -p "$port" -H "$DEPLOY_HOST" > ~/.ssh/known_hosts
-          fi
+          : "${DEPLOY_KNOWN_HOSTS:?set the verified SSH host key}"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
       - name: Deploy on VM
@@ -53,20 +48,21 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
           DEPLOY_PROFILES: ${{ secrets.DEPLOY_PROFILES }}
-          DEPLOY_BRANCH: ${{ secrets.DEPLOY_BRANCH }}
+          REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
           : "${DEPLOY_HOST:?set the DEPLOY_HOST repository secret}"
           : "${DEPLOY_USER:?set the DEPLOY_USER repository secret}"
           port="${DEPLOY_PORT:-22}"
+          printf -v args ' %q' "$DEPLOY_PATH" "$DEPLOY_PROFILES" "$REVISION"
           ssh -i ~/.ssh/deploy_key -p "$port" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             "$DEPLOY_USER@$DEPLOY_HOST" \
-            bash -s -- "${DEPLOY_PATH:-}" "${DEPLOY_PROFILES:-}" "${DEPLOY_BRANCH:-main}" <<'REMOTE'
+            "bash -s --$args" <<'REMOTE'
           set -euo pipefail
           target_dir="${1:-$HOME/exchange-rs}"
           profiles="${2:-}"
-          branch="${3:-main}"
+          revision="$3"
 
           cd "$target_dir"
           if [ ! -f .env.prod ]; then
@@ -74,16 +70,28 @@ jobs:
             exit 1
           fi
 
-          git fetch --prune origin
-          git checkout "$branch"
-          git pull --ff-only origin "$branch"
+          git fetch origin main
+          if [[ $(git rev-parse FETCH_HEAD) != "$revision" ]]; then
+            echo "Skipping superseded revision"
+            exit 0
+          fi
+          git diff --quiet && git diff --cached --quiet || exit 1
+          git checkout --detach "$revision"
 
           profile_flags=()
-          for profile in $profiles; do
-            profile_flags+=(--profile "$profile")
+          read -ra selected <<< "$profiles"
+          for profile in "${selected[@]}"; do
+            case "$profile" in
+              caddy|tunnel|simulator) profile_flags+=(--profile "$profile") ;;
+              *) echo "Invalid deployment profile" >&2; exit 1 ;;
+            esac
           done
 
-          docker compose -f compose.prod.yaml --env-file .env.prod \
-            "${profile_flags[@]}" up -d --build --remove-orphans
-          docker image prune -f
+          compose=(docker compose -f compose.prod.yaml --env-file .env.prod "${profile_flags[@]}")
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --build --remove-orphans --wait --wait-timeout 240
+          port=$("${compose[@]}" port exchange-ui 80)
+          symbol=$(docker compose -f compose.prod.yaml --env-file .env.prod exec -T engine-pod printenv ENGINE_POD_SYMBOLS)
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 3 --max-time 10 \
+            "http://$port/v1/book/${symbol%%,*}" -o /dev/null
           REMOTE

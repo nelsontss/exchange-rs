@@ -5,3 +5,8 @@ data
 coverage
 *.md
 apps/exchange-ui
+
+.env*
+**/.env*
+backups/
+bundle.tgz

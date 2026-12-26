@@ -43,8 +43,8 @@ Read these before designing or changing behaviour:
 - [`docs/local-dev.md`](docs/local-dev.md) — local Kafka/S3/PostgreSQL dev
   stack, identity/gateway flow, gRPC reflection and dev client.
 - [`docs/deployment.md`](docs/deployment.md) — single-host free/self-hosted
-  deployment (`compose.prod.yaml`, R2 checkpoints, Caddy/Cloudflare Tunnel,
-  backups).
+  deployment (`compose.prod.yaml`, local or R2 checkpoints, Caddy/Cloudflare Tunnel,
+  backups). See [AWS deployment](deploy/aws/README.md) for the ARM64 demo.
 - [`README.md`](README.md) — short overview and repository layout.
 
 If code and docs disagree, flag it and resolve the discrepancy rather than
