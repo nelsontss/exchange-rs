@@ -241,6 +241,10 @@ reflection is enabled for direct interaction with `grpcurl`/`grpcui`/Postman.
 The E2E workflow runs manually, on releases, and on version tags, not on every
 PR.
 
+GitHub Actions jobs are restricted to `nelsontss` (ID 36697946) on repository
+1496737177. Check the original actor and rerun initiator on every job, including
+upstream actors for deployment. Keep approval required for all external forks.
+
 CI runs fmt check, clippy with `-D warnings`, and the workspace tests.
 In `apps/exchange-ui`, CI runs `npm ci`, `npm run format:check`, `npm test`,
 `npm run build` and `npm run test:smoke` with Playwright Chromium. Keep smoke
