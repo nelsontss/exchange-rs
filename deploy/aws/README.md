@@ -61,3 +61,18 @@ data before deleting anything. Stop the instance, empty the dedicated release
 bucket, then delete the exchange-demo stack in CloudFormation. Stopping alone
 leaves storage billable. If other projects started sharing an OIDC provider
 created by this stack, preserve that provider before deletion.
+
+## Monthly AWS budget
+
+In the same CloudShell checkout, run `bash deploy/aws/budget.sh` after provisioning.
+Enter the alert address at the prompt. The separate `exchange-budget` stack
+emails at 75% and 100% of USD 2 in monthly actual account costs. At the 100%
+threshold AWS Budgets automatically initiates a stop of the exchange instance
+only. Other services contribute to the threshold. Prior spend this month counts.
+The script displays the resulting budget and action. Check the target instance
+and automatic approval. Re-run after replacing the VM.
+
+Billing updates can lag. EBS and S3 continue accruing charges after a stop.
+This is not a hard cap. Review the [budget action pricing](https://aws.amazon.com/aws-cost-management/aws-budgets/pricing/)
+if the account already has two action-enabled budgets. Delete the
+`exchange-budget` stack separately when retiring the demo.

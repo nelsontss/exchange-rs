@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Monthly AWS account spend alerts and automatic exchange VM stop
+Parameters:
+  Email:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[^@\s]+@[^@\s]+\.[^@\s]+'
+  Instance:
+    Type: AWS::EC2::Instance::Id
+Resources:
+  Monthly:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: exchange-account-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: 2, Unit: USD}
+        CostTypes:
+          IncludeCredit: true
+          IncludeRefund: true
+          IncludeTax: true
+          UseBlended: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            ThresholdType: PERCENTAGE
+            Threshold: 75
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref Email}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            ThresholdType: PERCENTAGE
+            Threshold: 100
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref Email}
+  StopRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: budgets.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: StopExchangeOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:*:document/AWS-StopEC2Instance'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:*:automation-definition/AWS-StopEC2Instance:*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:*:automation-execution/*'
+              - Effect: Allow
+                Action: ec2:DescribeInstanceStatus
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:StopInstances
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}'
+  StopExchange:
+    Type: AWS::Budgets::BudgetsAction
+    Properties:
+      BudgetName: !Ref Monthly
+      NotificationType: ACTUAL
+      ActionThreshold: {Type: PERCENTAGE, Value: 100}
+      ActionType: RUN_SSM_DOCUMENTS
+      ApprovalModel: AUTOMATIC
+      ExecutionRoleArn: !GetAtt StopRole.Arn
+      Definition:
+        SsmActionDefinition:
+          Subtype: STOP_EC2_INSTANCES
+          Region: !Ref AWS::Region
+          InstanceIds: [!Ref Instance]
+      Subscribers:
+        - {Type: EMAIL, Address: !Ref Email}
