@@ -13,7 +13,7 @@ echo "Storage and usage are billable. There is no hard spending cap."
 read -rp 'Type deploy to create the stack: ' answer
 [[ "$answer" == deploy ]] || exit 1
 aws cloudformation create-stack --stack-name "$stack" --template-body "file://$(dirname "$0")/stack.yaml" \
-  --capabilities CAPABILITY_IAM --parameters ParameterKey=Repository,ParameterValue=nelsontss/exchange-rs \
+  --capabilities CAPABILITY_IAM --parameters ParameterKey=Repository,ParameterValue=nelsontss@36697946/exchange-rs@1496737177 \
   "ParameterKey=ExistingProvider,ParameterValue=$provider"
 aws cloudformation wait stack-create-complete --stack-name "$stack"
 aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].Outputs' --output table

@@ -3,7 +3,7 @@ Description: Single-host ARM64 exchange demo, outbound IPv6 only
 Parameters:
   Repository:
     Type: String
-    AllowedPattern: '[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+'
+    AllowedPattern: '[a-zA-Z0-9_.-]+@[0-9]+/[a-zA-Z0-9_.-]+@[0-9]+'
   ExistingProvider:
     Type: String
     Default: ''

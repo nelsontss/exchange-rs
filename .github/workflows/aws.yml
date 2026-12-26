@@ -64,6 +64,7 @@ jobs:
             if aws s3 cp "s3://$BUCKET/status" status --only-show-errors 2>/dev/null &&
                read -r deployed url <status && [[ "$deployed" == "$RELEASE" && "$url" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]; then
               curl -fsS --max-time 12 "$url/v1/book/BTC-USD" | jq -e '.symbol == "BTC-USD"' >/dev/null
+              echo "::notice::Exchange ready at $url/trade/BTC-USD"
               echo "[Open the exchange]($url/trade/BTC-USD)" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
