@@ -8,8 +8,15 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
   e2e:
+    if: >-
+      github.repository_id == '1496737177' &&
+      github.actor_id == '36697946' &&
+      github.triggering_actor == 'nelsontss'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

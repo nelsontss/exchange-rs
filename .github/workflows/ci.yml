@@ -4,8 +4,18 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust:
+    if: >-
+      github.repository_id == '1496737177' &&
+      github.actor_id == '36697946' &&
+      github.triggering_actor == 'nelsontss' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.user.id == 36697946 &&
+        github.event.pull_request.head.repo.id == 1496737177))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,6 +28,13 @@ jobs:
       - run: cargo test --workspace
 
   exchange-ui:
+    if: >-
+      github.repository_id == '1496737177' &&
+      github.actor_id == '36697946' &&
+      github.triggering_actor == 'nelsontss' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.user.id == 36697946 &&
+        github.event.pull_request.head.repo.id == 1496737177))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:

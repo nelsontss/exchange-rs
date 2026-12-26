@@ -12,16 +12,22 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-prod
-  cancel-in-progress: false
-
 jobs:
   deploy:
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (vars.SSH_AUTO_DEPLOY == 'true' && github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
+      github.repository_id == '1496737177' &&
+      github.actor_id == '36697946' &&
+      github.triggering_actor == 'nelsontss' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.SSH_AUTO_DEPLOY == 'true' &&
+        github.event.workflow_run.actor.id == 36697946 &&
+        github.event.workflow_run.triggering_actor.id == 36697946 &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push'))
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Configure SSH
