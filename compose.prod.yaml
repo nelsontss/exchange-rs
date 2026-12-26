@@ -4,7 +4,7 @@ name: exchange-rs-prod
 #
 # Unlike compose.yaml (local dev), this file:
 #   - keeps Kafka, PostgreSQL, gRPC and app ports internal to the Compose network
-#   - stores engine-pod checkpoints in an external S3-compatible store (R2)
+#   - stores engine-pod checkpoints on the engine volume or in R2
 #   - requires injected secrets and a public HTTPS origin
 #   - exposes only the UI on loopback; use the `caddy` or `tunnel` profile for ingress
 #   - makes the simulator opt-in via the `simulator` profile
@@ -143,10 +143,10 @@ services:
       ENGINE_POD_KAFKA_TOPIC: engine.wal.commands
       ENGINE_POD_KAFKA_MARKET_TOPIC: market.events
       ENGINE_POD_KAFKA_PRIVATE_TOPIC: private.reports
-      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?set R2_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?set R2_SECRET_ACCESS_KEY}
+      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
       AWS_DEFAULT_REGION: ${R2_REGION:-auto}
-      AWS_ENDPOINT_URL_S3: ${R2_ENDPOINT_URL:?set R2_ENDPOINT_URL}
+      AWS_ENDPOINT_URL_S3: ${R2_ENDPOINT_URL:-}
     volumes:
       - engine-pod-data:/var/lib/engine-pod/data
     depends_on:

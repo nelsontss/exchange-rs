@@ -1,7 +1,7 @@
 # Production deployment on a single free VM
 
 `compose.prod.yaml` runs the whole exchange on one small host (for example an
-Oracle Cloud Always Free Ampere A1 VM) and uses Cloudflare R2 for engine-pod
+Oracle Cloud Always Free Ampere A1 VM) and uses the persistent engine volume for
 checkpoints. It is intended for demos and low-traffic public instances, not
 high availability.
 
@@ -10,18 +10,21 @@ Unlike [`compose.yaml`](../compose.yaml) (local development), it:
 - keeps Kafka, PostgreSQL, gRPC, REST and WebSocket app ports internal to the
   Compose network; only the UI Nginx is bound to loopback
 - requires explicit secrets and a public HTTPS origin (`EXCHANGE_PUBLIC_URL`)
-- stores checkpoints in an S3-compatible endpoint (R2) instead of LocalStack
+- stores checkpoints on disk by default, with optional external R2 storage
 - omits Kafka UI and `IDENTITY_SEED_CLIENTS`
 - makes the simulator opt-in (`--profile simulator`)
 - provides Caddy (`--profile caddy`) or Cloudflare Tunnel (`--profile tunnel`)
   ingress instead of exposing backend ports
+
+For AWS, follow the [CloudShell and Actions setup](../deploy/aws/README.md).
+For measured resource use with three synthetic bots, see the [local ARM64 sizing test](t4g-small-benchmark.md).
 
 ## Recommended free layout
 
 | Resource | Free option | Notes |
 | --- | --- | --- |
 | VM for all apps + Kafka + PostgreSQL | Oracle Cloud Always Free Ampere A1: 2 OCPU / 12 GB RAM, 200 GB block storage, 10 TB egress/month | Home region only; ARM capacity can be scarce; idle instances may be reclaimed. Keep backups. |
-| Checkpoints | Cloudflare R2 free: 10 GB storage, 1M Class A and 10M Class B ops/month, free egress | S3-compatible; bucket `exchange-checkpoints`, prefix `engine-pod/` |
+| Checkpoints | Local volume, or Cloudflare R2 free: 10 GB storage, 1M Class A and 10M Class B ops/month, free egress | S3-compatible; bucket `exchange-checkpoints`, prefix `engine-pod/` |
 | Ingress / TLS | Cloudflare Tunnel free, or Caddy + Let's Encrypt on the VM public IP | Only expose one ingress; never publish Kafka/PostgreSQL/gRPC/REST directly |
 | Images / CI | Build on the VM, or GitHub Actions + GHCR (public repo) | The VM is ARM64; build natively or use `docker buildx --platform linux/arm64` |
 | Domain | Optional; `*.sslip.io`/`*.nip.io` with Caddy works without buying one | A Cloudflare-managed domain is needed for a named tunnel |
@@ -45,7 +48,15 @@ Self-host single-node Kafka on the VM.
    - With Caddy: allow 80/tcp and 443/tcp (and 443/udp for HTTP/3).
    - Never open 9092, 55432, 50051 or 8081–8084.
 
-## 2. Create the R2 bucket and credentials
+## 2. Choose checkpoint storage
+
+For a new demo, keep the example file URL. The named volume survives Compose
+recreates and VM reboots. Losing the volume also loses local checkpoints.
+Back up the VM disk and never use `down -v` on this deployment. Keep existing
+R2 deployments pointed at their original bucket and prefix.
+
+For optional external checkpoints, complete these steps after preparing the
+environment file in section 3. Monitor usage to avoid overage charges.
 
 1. Create a bucket, for example `exchange-checkpoints`.
 2. Create an R2 API token with **Object Read & Write** for that bucket.
@@ -175,8 +186,7 @@ and gateway APIs, so it needs OAuth clients; do not re-enable
    $COMPOSE --profile simulator up -d
    ```
 
-The simulator keeps CPU and network activity flowing, which also helps avoid
-Oracle's idle-instance reclamation rule. If you enable the simulator profile
+Bot traffic does not guarantee protection from Oracle idle reclamation. If you enable the simulator profile
 without configuring the clients, it fails fast at startup.
 
 ## 7. Backups
@@ -192,7 +202,7 @@ without configuring the clients, it fails fast at startup.
   ```
 
   Add an R2 lifecycle rule to expire old `backups/` objects.
-- **Engine checkpoints** already live in R2. WAL/Kafka stay on the VM disk, so
+- **Engine checkpoints** share the engine volume unless you configure R2. WAL/Kafka stay on the VM disk, so
   keep Kafka retention long enough (`KAFKA_RETENTION_HOURS`, default 168) to
   cover the interval between checkpoints and the tail needed for node-loss
   recovery.
@@ -219,26 +229,25 @@ without configuring the clients, it fails fast at startup.
 
 ## 9. Continuous deployment with GitHub Actions
 
-Cloudflare R2 is only the checkpoint store; the deploy target is the Oracle VM.
+The deploy target is the Oracle VM.
 GitHub Actions can SSH to the VM and run the same Compose deployment. The
 workflow lives in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)
 and runs:
 
-- automatically after the `ci` workflow succeeds on `main`
+- automatically after successful main CI when Actions variable `SSH_AUTO_DEPLOY` is `true`
 - manually from **Actions → deploy → Run workflow**
 
-It connects over SSH, updates the VM checkout with `git pull --ff-only`,
+It connects over SSH, checks out the triggering revision if still at the tip of main,
 runs `docker compose -f compose.prod.yaml --env-file .env.prod ... up -d --build --remove-orphans`,
-and prunes dangling images. Images are built on the VM (ARM native), so no
+waits for health checks and requests the first order book through Nginx. Images are built on the VM (ARM native), so no
 registry, QEMU or ARM runner is needed.
 
 ### VM preparation
 
 1. Clone the repository on the VM at a stable path (for example
    `~/exchange-rs`).
-2. Create `.env.prod` there and do the initial
-   `docker compose -f compose.prod.yaml --env-file .env.prod --profile <ingress> up -d --build`
-   as described above.
+2. Create `.env.prod` there. Start with `caddy`, provision OAuth clients as described
+   above, then set `DEPLOY_PROFILES` to `caddy simulator` and deploy again.
 3. Create a dedicated SSH key for deployments, add the public key to the VM
    user's `~/.ssh/authorized_keys`, and use key-only SSH (disable password
    authentication).
@@ -257,13 +266,12 @@ Add these under **Settings → Secrets and variables → Actions**:
 | `DEPLOY_HOST` | yes | VM IP or hostname |
 | `DEPLOY_USER` | yes | SSH user (for example `ubuntu` or `opc`) |
 | `DEPLOY_SSH_KEY` | yes | Private key matching the VM `authorized_keys` entry |
-| `DEPLOY_KNOWN_HOSTS` | recommended | Output of `ssh-keyscan -p <port> -H <host>`; if omitted the workflow falls back to `ssh-keyscan` |
+| `DEPLOY_KNOWN_HOSTS` | yes | SSH known_hosts entry verified against the VM console host key fingerprint |
 | `DEPLOY_PORT` | no | SSH port (default `22`) |
 | `DEPLOY_PATH` | no | VM checkout path (default `$HOME/exchange-rs`) |
 | `DEPLOY_PROFILES` | no | Ingress profile(s), e.g. `caddy` or `tunnel`; leave unset if none |
-| `DEPLOY_BRANCH` | no | Branch to deploy (default `main`) |
 
-The VM checkout must be able to `git pull` without interactive credentials
+The VM checkout must be able to `git fetch` without interactive credentials
 (public repository over HTTPS, or a read-only deploy key for a private repo).
 The GitHub-hosted runner needs network access to the VM's SSH port; if the VCN
 security list restricts SSH to your own IP, allow GitHub Actions runner

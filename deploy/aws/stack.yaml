@@ -1,0 +1,213 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Single-host ARM64 exchange demo, outbound IPv6 only
+Parameters:
+  Repository:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+'
+  ExistingProvider:
+    Type: String
+    Default: ''
+  Image:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingProvider, '']
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  IPv6:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      AmazonProvidedIpv6CidrBlock: true
+      VpcId: !Ref Network
+  Subnet:
+    Type: AWS::EC2::Subnet
+    DependsOn: IPv6
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.77.0.0/24
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt Network.Ipv6CidrBlocks], 1, 64]]
+      MapPublicIpOnLaunch: false
+  Gateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Properties:
+      VpcId: !Ref Network
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+  Outbound:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationIpv6CidrBlock: '::/0'
+      EgressOnlyInternetGatewayId: !Ref Gateway
+  Link:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref Routes
+      SubnetId: !Ref Subnet
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No incoming connections
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIpv6: '::/0'
+  Releases:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: IncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+  Provider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  Publisher:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref Provider, !Ref ExistingProvider]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${Repository}:ref:refs/heads/main'
+      Policies:
+        - PolicyName: Publish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${Releases.Arn}/release/*'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Releases.Arn}/status'
+  Reader:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Receive
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Releases.Arn}/release/*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${Releases.Arn}/status'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Reader]
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        InstanceType: t4g.small
+        ImageId: !Ref Image
+        CreditSpecification: {CpuCredits: standard}
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        IamInstanceProfile:
+          Arn: !GetAtt Profile.Arn
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              Encrypted: true
+              VolumeType: gp3
+              VolumeSize: 18
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            Ipv6AddressCount: 1
+            SubnetId: !Ref Subnet
+            Groups: [!Ref Firewall]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -eu
+            install -d -m 700 /opt/exchange
+            cd /opt/exchange
+            cat >poll <<'POLL'
+            #!/bin/bash
+            set -euo pipefail
+            umask 077
+            export AWS_DEFAULT_REGION=${AWS::Region} AWS_USE_DUALSTACK_ENDPOINT=true
+            export STORE=s3://${Releases}
+            if ! command -v docker >/dev/null; then
+              dnf --disablerepo='*' --enablerepo=amazonlinux install -y docker
+            fi
+            systemctl enable --now docker
+            aws s3 cp "$STORE/release/current" current --only-show-errors
+            read -r id digest <current
+            [[ $id =~ ^[0-9]+-[0-9]+$ && $digest =~ ^[a-f0-9]{64}$ ]]
+            if [[ ! -f installed || $(cat current) != $(cat installed) ]]; then
+              aws s3 cp "$STORE/release/bundle.tgz" bundle.tgz --only-show-errors
+              echo "$digest  bundle.tgz" | sha256sum -c -
+              tar xzf bundle.tgz
+              docker load -i images.tar
+              rm -f images.tar bundle.tgz
+              install -D -m 755 compose /usr/local/lib/docker/cli-plugins/docker-compose
+              cp current installed
+            fi
+            bash activate.sh "$id"
+            POLL
+            cat >/etc/systemd/system/exchange.service <<'UNIT'
+            [Unit]
+            After=network-online.target docker.service
+            Wants=network-online.target
+            [Service]
+            WorkingDirectory=/opt/exchange
+            ExecStart=/bin/bash /opt/exchange/poll
+            Restart=always
+            RestartSec=60
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now exchange
+  Host:
+    Type: AWS::EC2::Instance
+    DependsOn: [Link, Outbound]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Launch
+        Version: !GetAtt Launch.LatestVersionNumber
+      Tags:
+        - {Key: Name, Value: exchange-demo}
+Outputs:
+  Role:
+    Value: !GetAtt Publisher.Arn
+  Bucket:
+    Value: !Ref Releases
+  Instance:
+    Value: !Ref Host
