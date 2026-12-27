@@ -42,7 +42,7 @@ Read these before designing or changing behaviour:
   engine pod, order gateway, control plane, market data and communication.
 - [`docs/local-dev.md`](docs/local-dev.md) — local Kafka/S3/PostgreSQL dev
   stack, identity/gateway flow, gRPC reflection and dev client.
-- [`docs/deployment.md`](docs/deployment.md) — single-host free/self-hosted
+- [`docs/deployment.md`](docs/deployment.md) — AWS and self-hosted
   deployment (`compose.prod.yaml`, local or R2 checkpoints, Caddy/Cloudflare Tunnel,
   backups). See [AWS deployment](deploy/aws/README.md) for the ARM64 demo.
 - [`README.md`](README.md) — short overview and repository layout.
@@ -178,9 +178,12 @@ per-symbol `(command_seq, report_index)` dedupe watermarks (JWT `read` at
 handshake, resolving participant from `sub`, slow-consumer close `1013`,
 live-only); a separate durable history consumer uses a stable consumer group
 (`PRIVATE_DATA_HISTORY_GROUP_ID`, earliest reset), applies each report to
-PostgreSQL in a transaction, commits offsets after DB commit, and projects only
+PostgreSQL in a transaction, commits offsets after DB commit, and projects
 `private_history.orders` (Ack/Fill/CancelAck/Done aggregate order state guarded
 by monotonic `(command_seq, report_index)`; Reject ignored; no fills/raw tables).
+Filled and cancelled orders expire after 24 hours by default. Keep
+`private_history.projection_watermarks` per participant and symbol across cleanup.
+Run `./scripts/test-private-retention.sh` for the disposable PostgreSQL test.
 REST `GET /v1/orders/{order_id}?symbol=...` and
 `GET /v1/orders?symbol=&status=&after=&limit=` are served by
 `private-market-data` with JWT `read` scope, participant isolation, opaque

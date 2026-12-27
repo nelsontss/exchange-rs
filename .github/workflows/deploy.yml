@@ -1,6 +1,6 @@
 name: deploy
 
-# Deploy compose.prod.yaml to the Oracle VM after CI succeeds on main,
+# Deploy over SSH after main CI succeeds when SSH_AUTO_DEPLOY is enabled,
 # or manually from the Actions tab.
 on:
   workflow_run:
