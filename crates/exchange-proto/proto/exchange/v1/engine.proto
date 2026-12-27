@@ -74,6 +74,7 @@ message CancelRejection {
     CODE_UNSPECIFIED = 0;
     CODE_UNKNOWN_SYMBOL = 1;
     CODE_ORDER_NOT_FOUND = 2;
+    // Legacy pods only. New pods return CODE_ORDER_NOT_FOUND for terminal orders.
     CODE_ORDER_NOT_ACTIVE = 3;
     CODE_OVERLOADED = 4;
   }

@@ -185,16 +185,14 @@ pub fn map_cancel_rejection(code: i32) -> ApiError {
             "unknown_symbol",
             "symbol does not exist",
         ),
-        cancel_rejection::Code::OrderNotFound => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "order_not_found",
-            "no order with that id",
-        ),
-        cancel_rejection::Code::OrderNotActive => ApiError::new(
-            StatusCode::CONFLICT,
-            "order_not_active",
-            "order is already filled or cancelled",
-        ),
+        // Normalize the legacy response during rolling engine upgrades.
+        cancel_rejection::Code::OrderNotFound | cancel_rejection::Code::OrderNotActive => {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                "no active order with that id",
+            )
+        }
         cancel_rejection::Code::Overloaded => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded",

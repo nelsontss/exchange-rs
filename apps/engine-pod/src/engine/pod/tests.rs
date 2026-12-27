@@ -390,7 +390,7 @@ async fn live_order_can_be_cancelled_by_its_owner() {
     // The order is no longer live.
     assert_eq!(
         cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 }
 
@@ -424,7 +424,7 @@ async fn cancel_removes_liquidity_from_the_book() {
 }
 
 #[tokio::test]
-async fn cancelling_a_filled_order_is_not_active() {
+async fn cancelling_a_filled_order_is_not_found() {
     let pod = pod().await;
 
     accepted(
@@ -454,7 +454,7 @@ async fn cancelling_a_filled_order_is_not_active() {
 
     assert_eq!(
         cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 }
 
@@ -661,7 +661,7 @@ async fn node_loss_fallback_recovers_checkpoint_plus_kafka_tail() {
 
     assert_eq!(
         cancel_rejected(pod.cancel(cancel_request("bob", 2)).await.unwrap()),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
     let fill = accepted(
         pod.submit(order(
@@ -678,7 +678,7 @@ async fn node_loss_fallback_recovers_checkpoint_plus_kafka_tail() {
     assert_eq!(fill.order_id, OrderId::new(4));
     assert_eq!(
         cancel_rejected(pod.cancel(cancel_request("alice", 1)).await.unwrap()),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
     let cancelled = cancelled(pod.cancel(cancel_request("alice", 3)).await.unwrap());
     assert_eq!(cancelled.order_id, OrderId::new(3));

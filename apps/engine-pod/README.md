@@ -156,8 +156,9 @@ gRPC SubmitOrder/CancelOrder
   failure; the actor polls on wake.
 - `MatchingSymbolEngine` implements the `SymbolEngine` trait and keeps the matching `Engine<i64,u64>` plus an order registry
   (`order_id -> participant, request_id, symbol, side, price, quantity, TIF`).
-  Accepted orders (including terminal ones) remain in the registry for
-  cancel-state/ownership checks, private report attribution and checkpoints.
+  The registry keeps live orders. Both live processing and replay release
+  completed orders after report generation. Cancel then returns `order_not_found`.
+  Restore drops terminal records from older checkpoints.
 
 ## WAL
 

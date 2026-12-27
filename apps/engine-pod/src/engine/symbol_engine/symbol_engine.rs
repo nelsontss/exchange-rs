@@ -1,10 +1,10 @@
 //! Concrete per-symbol engine: matching engine + order registry + checkpoints.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use exchange_domain::{OrderId, Side, Symbol, TimeInForce};
 use matching_engine_rs::{
-    CancelError, Engine, NewOrder, OrderId as EngineOrderId, Reject, Side as EngineSide,
+    CancelError, Engine, EventKind, NewOrder, OrderId as EngineOrderId, Reject, Side as EngineSide,
     TimeInForce as EngineTimeInForce,
 };
 
@@ -68,10 +68,9 @@ impl MatchingSymbolEngine {
     }
 
     pub(crate) fn submit(&mut self, order: &Order, command_seq: u64) -> SubmitAck {
-        self.latest_command_seq = command_seq;
-        let new_order = new_order(order);
-        let result = self.engine.submit(new_order);
-        self.finish_submit(order, result)
+        let (ack, events) = self.submit_collecting(order, command_seq);
+        self.retire_completed(&events);
+        ack
     }
 
     pub(crate) fn submit_collecting(
@@ -112,22 +111,9 @@ impl MatchingSymbolEngine {
     }
 
     pub(crate) fn cancel(&mut self, cancel: &CancelRequest, command_seq: u64) -> CancelAck {
-        self.latest_command_seq = command_seq;
-        let Some(record) = self.orders.get(&cancel.order_id) else {
-            return CancelAck::Rejected {
-                code: CancelRejectCode::OrderNotFound,
-            };
-        };
-        if record.participant != cancel.participant {
-            return CancelAck::Rejected {
-                code: CancelRejectCode::OrderNotFound,
-            };
-        }
-        let snapshot = order_snapshot(cancel.order_id, record);
-        let result = self
-            .engine
-            .cancel(EngineOrderId::new(cancel.order_id.get()));
-        finish_cancel(snapshot, result)
+        let (ack, events) = self.cancel_collecting(cancel, command_seq);
+        self.retire_completed(&events);
+        ack
     }
 
     pub(crate) fn cancel_collecting(
@@ -192,12 +178,33 @@ impl MatchingSymbolEngine {
         let SymbolCheckpoint {
             symbol,
             engine: engine_checkpoint,
-            orders: order_records,
+            orders: mut order_records,
         } = checkpoint;
-        let mut orders = HashMap::new();
+        // Older checkpoints also contain terminal orders. Validate uniqueness
+        // before filtering, without allocating a second full historical map.
+        order_records.sort_unstable_by_key(|r| r.order_id);
+        if let Some(pair) = order_records
+            .windows(2)
+            .find(|p| p[0].order_id == p[1].order_id)
+        {
+            return Err(CheckpointError::Corrupt(format!(
+                "duplicate order {} in checkpoint registry",
+                pair[0].order_id
+            )));
+        }
+        let live: HashSet<_> = engine_checkpoint
+            .levels
+            .iter()
+            .flat_map(|level| &level.orders)
+            .map(|order| OrderId::new(order.id.get()))
+            .collect();
+        let mut orders = HashMap::with_capacity(live.len());
         for record in order_records {
+            if !live.contains(&record.order_id) {
+                continue;
+            }
             let order_id = record.order_id;
-            let previous = orders.insert(
+            orders.insert(
                 order_id,
                 OrderMetadata {
                     participant: record.participant,
@@ -209,11 +216,6 @@ impl MatchingSymbolEngine {
                     time_in_force: record.time_in_force,
                 },
             );
-            if previous.is_some() {
-                return Err(CheckpointError::Corrupt(format!(
-                    "duplicate order {order_id} in checkpoint registry"
-                )));
-            }
         }
 
         for level in &engine_checkpoint.levels {
@@ -264,7 +266,7 @@ fn finish_cancel(snapshot: OrderSnapshot, result: Result<u64, CancelError>) -> C
     match result {
         Ok(_) => CancelAck::Cancelled { order: snapshot },
         Err(CancelError::Unknown(_)) => CancelAck::Rejected {
-            code: CancelRejectCode::OrderNotActive,
+            code: CancelRejectCode::OrderNotFound,
         },
         _ => panic!("unhandled matching engine cancel error"),
     }
@@ -293,6 +295,14 @@ impl SymbolEngine for MatchingSymbolEngine {
         command_seq: u64,
     ) -> (CancelAck, Vec<matching_engine_rs::Event<i64, u64>>) {
         MatchingSymbolEngine::cancel_collecting(self, cancel, command_seq)
+    }
+
+    fn retire_completed(&mut self, events: &[matching_engine_rs::Event<i64, u64>]) {
+        for event in events {
+            if let EventKind::Done { id, .. } = &event.kind {
+                self.orders.remove(&OrderId::new(id.get()));
+            }
+        }
     }
 
     fn engine_sequence(&self) -> u64 {

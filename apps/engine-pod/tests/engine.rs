@@ -432,7 +432,7 @@ async fn submit_rejects_invalid_wire_values() {
 }
 
 #[tokio::test]
-async fn cancel_live_order_returns_order_info_and_repeat_is_not_active() {
+async fn cancel_live_order_returns_order_info_and_repeat_is_not_found() {
     let (_dir, mut client) = start_test().await;
 
     let submitted = accepted(
@@ -467,7 +467,7 @@ async fn cancel_live_order_returns_order_info_and_repeat_is_not_active() {
         .into_inner();
     assert_eq!(
         cancel_rejected_code(again),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 }
 
@@ -513,7 +513,7 @@ async fn cancel_removes_liquidity_from_book() {
 }
 
 #[tokio::test]
-async fn cancel_filled_order_is_not_active() {
+async fn cancel_filled_order_is_not_found() {
     let (_dir, mut client) = start_test().await;
 
     let maker = accepted(
@@ -552,7 +552,7 @@ async fn cancel_filled_order_is_not_active() {
         .into_inner();
     assert_eq!(
         cancel_rejected_code(maker_cancel),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 
     let taker_cancel = client
@@ -562,12 +562,12 @@ async fn cancel_filled_order_is_not_active() {
         .into_inner();
     assert_eq!(
         cancel_rejected_code(taker_cancel),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 }
 
 #[tokio::test]
-async fn cancel_ioc_remainder_is_not_active() {
+async fn cancel_ioc_remainder_is_not_found() {
     let (_dir, mut client) = start_test().await;
 
     let ioc = accepted(
@@ -591,7 +591,7 @@ async fn cancel_ioc_remainder_is_not_active() {
         .into_inner();
     assert_eq!(
         cancel_rejected_code(cancel),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 }
 

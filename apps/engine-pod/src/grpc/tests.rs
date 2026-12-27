@@ -454,7 +454,7 @@ async fn submit_and_cancel_round_trip() {
         .into_inner();
     assert_eq!(
         cancel_rejected_code(again),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 }
 

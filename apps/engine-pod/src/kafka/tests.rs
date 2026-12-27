@@ -464,7 +464,7 @@ async fn pod_node_loss_fallback_through_real_rdkafka_mock_cluster() {
     assert!(matches!(
         taker_cancel,
         CancelAck::Rejected {
-            code: CancelRejectCode::OrderNotActive
+            code: CancelRejectCode::OrderNotFound
         }
     ));
     let resting_cancel = pod.cancel(cancel_req("alice", 3)).await.expect("cancel");

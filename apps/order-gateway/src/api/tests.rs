@@ -481,10 +481,10 @@ async fn maps_pod_rejections_and_rpc_failures() {
         ))
         .await
         .expect("response");
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         response_json(response).await["error"]["code"],
-        json!("order_not_active")
+        json!("order_not_found")
     );
 
     pod.push_submit(Err(PodRpcError::Unavailable("down".to_string())));

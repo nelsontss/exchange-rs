@@ -200,7 +200,7 @@ resumes command processing.
 `SymbolEngine` is the per-symbol consistency boundary:
 
 - wraps the matching engine (`Engine<i64, u64>`, prices in ticks, quantities in
-  lots) and an order registry of accepted orders (including terminal ones):
+  lots) and a registry of live orders:
   `order_id → participant, request_id, symbol, side, price, quantity, TIF`.
 - Submit/cancel return a weak disposition: accepted/cancelled order terms or a
   typed reject. Execution state (fills/done/remaining) is **not** part of the
@@ -209,8 +209,13 @@ resumes command processing.
 - Engine-level rejections are still sequenced commands. The command is logged
   before apply; deterministic replay produces the same rejection and no state
   change. Gateway-level validation failures never reach the actor/WAL.
-- The registry remains authoritative for ownership, cancel state, private
-  report attribution and checksums at checkpoint boundaries.
+- Keep metadata for both sides until the command’s fill and done reports are
+  built. In live processing and replay, remove every order with a matching
+  engine `Done` event after projection, before the next command. This includes
+  IOC remainders. Cancel of a completed order returns `order_not_found`.
+- Checkpoints retain only live metadata. Older checkpoints may include
+  terminal records. Restore validates duplicate IDs and all live records,
+  discards records outside the book and preserves engine counters.
 - All state transitions are commands; replaying committed commands through a
   fresh `SymbolEngine` yields identical engine and registry state.
 

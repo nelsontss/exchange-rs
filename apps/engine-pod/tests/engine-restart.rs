@@ -183,7 +183,7 @@ async fn grpc_restart_restores_orders_fills_book_and_order_ids() {
                 .expect("cancel rpc")
                 .into_inner()
         ),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 
     // The maker has 2 lots left after replay: a FOK buy for 2 fills it.
@@ -212,7 +212,7 @@ async fn grpc_restart_restores_orders_fills_book_and_order_ids() {
                 .expect("cancel rpc")
                 .into_inner()
         ),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 
     // The other resting order survived and can still be cancelled.
@@ -336,7 +336,7 @@ async fn grpc_restart_from_trimmed_checkpoint_restores_state() {
                 .expect("cancel rpc")
                 .into_inner()
         ),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 
     let fill_remainder = accepted(
@@ -363,7 +363,7 @@ async fn grpc_restart_from_trimmed_checkpoint_restores_state() {
                 .expect("cancel rpc")
                 .into_inner()
         ),
-        cancel_rejection::Code::OrderNotActive
+        cancel_rejection::Code::OrderNotFound
     );
 
     server.abort();

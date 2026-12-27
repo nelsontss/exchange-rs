@@ -101,7 +101,7 @@ flowchart LR
 - On each reprice loop it computes desired orders, cancels orders no longer
   desired (or older than max order age), and submits missing slots.
 - Cancel result handling:
-  - `200` or `409 order_not_active` / `404 order_not_found` → remove tracking
+  - `200` or `404 order_not_found` (also legacy `409 order_not_active`) → remove tracking
   - transient network/5xx → keep tracking and retry next cycle; do not place a
     duplicate order for an occupied slot.
 - Private WebSocket listener per resting bot removes orders on `done` and
@@ -136,7 +136,7 @@ flowchart LR
 | Private WS unavailable | bot still reconciles via periodic max-order refresh; WS reconnects with backoff |
 | External feed down/stale | venue bot cancels its tracked quotes; hybrid falls back to synthetic reference |
 | Bot process crash | graceful shutdown cancels tracked maker orders; hard crash can leave resting orders because no order-query API exists yet |
-| Order filled before cancel | gateway returns `order_not_active`/`order_not_found`; treated as gone and slot replenished |
+| Order filled before cancel | gateway returns `order_not_found`; treated as gone and slot replenished |
 
 ## Non-goals / future
 

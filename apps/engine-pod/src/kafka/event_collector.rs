@@ -74,12 +74,12 @@ impl EventProjection {
 
     pub(crate) fn project_submit<E: SymbolEngine>(
         &mut self,
-        engine: &E,
+        engine: &mut E,
         order: &Order,
         command_seq: u64,
         ts: i64,
         ack: &SubmitAck,
-        events: impl IntoIterator<Item = EngineEvent<i64, u64>>,
+        events: Vec<EngineEvent<i64, u64>>,
     ) -> Result<EventBatch, ProjectionError> {
         let mut batch = EventBatch::default();
         let mut report_index = 0u64;
@@ -114,18 +114,19 @@ impl EventProjection {
                 }),
             ),
         }
-        collector.apply_events(events)?;
-        Ok(batch)
+        let result = collector.apply_events(&events);
+        engine.retire_completed(&events);
+        result.map(|()| batch)
     }
 
     pub(crate) fn project_cancel<E: SymbolEngine>(
         &mut self,
-        engine: &E,
+        engine: &mut E,
         cancel: &crate::engine::CancelRequest,
         command_seq: u64,
         ts: i64,
         ack: &CancelAck,
-        events: impl IntoIterator<Item = EngineEvent<i64, u64>>,
+        events: Vec<EngineEvent<i64, u64>>,
     ) -> Result<EventBatch, ProjectionError> {
         let mut batch = EventBatch::default();
         let mut report_index = 0u64;
@@ -160,8 +161,9 @@ impl EventProjection {
                 }),
             ),
         }
-        collector.apply_events(events)?;
-        Ok(batch)
+        let result = collector.apply_events(&events);
+        engine.retire_completed(&events);
+        result.map(|()| batch)
     }
 }
 
@@ -179,17 +181,14 @@ struct EventCollector<'a, E: SymbolEngine> {
 }
 
 impl<E: SymbolEngine> EventCollector<'_, E> {
-    fn apply_events(
-        &mut self,
-        events: impl IntoIterator<Item = EngineEvent<i64, u64>>,
-    ) -> Result<(), ProjectionError> {
+    fn apply_events(&mut self, events: &[EngineEvent<i64, u64>]) -> Result<(), ProjectionError> {
         for event in events {
             self.event(event)?;
         }
         Ok(())
     }
 
-    fn event(&mut self, event: EngineEvent<i64, u64>) -> Result<(), ProjectionError> {
+    fn event(&mut self, event: &EngineEvent<i64, u64>) -> Result<(), ProjectionError> {
         let expected = self
             .last_engine_seq
             .checked_add(1)
@@ -202,7 +201,7 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
         }
         *self.last_engine_seq = event.sequence.get();
 
-        match event.kind {
+        match &event.kind {
             EventKind::Accepted { .. } | EventKind::Rested { .. } => {}
             EventKind::Fill(fill) => {
                 let taker_side = from_engine_side(fill.taker_side);
@@ -274,8 +273,8 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                     private_report_envelope::Kind::Done(DoneReport {
                         order_id: order_id.to_string(),
                         reason: reason as i32,
-                        filled_lots: filled,
-                        remaining_lots: remaining,
+                        filled_lots: *filled,
+                        remaining_lots: *remaining,
                     }),
                 );
             }
@@ -291,9 +290,9 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                     ts_micros: self.ts,
                     symbol: self.symbol.as_str().to_string(),
                     kind: Some(market_event_envelope::Kind::LevelChanged(LevelChanged {
-                        side: proto_side(from_engine_side(side)),
-                        price_ticks: price,
-                        quantity_lots: quantity,
+                        side: proto_side(from_engine_side(*side)),
+                        price_ticks: *price,
+                        quantity_lots: *quantity,
                     })),
                 });
             }
@@ -305,8 +304,8 @@ impl<E: SymbolEngine> EventCollector<'_, E> {
                     ts_micros: self.ts,
                     symbol: self.symbol.as_str().to_string(),
                     kind: Some(market_event_envelope::Kind::BboChanged(BboChanged {
-                        bid: book_level(bid),
-                        ask: book_level(ask),
+                        bid: book_level(bid.as_ref()),
+                        ask: book_level(ask.as_ref()),
                     })),
                 });
             }
@@ -417,7 +416,7 @@ fn cancel_reject_code(code: CancelRejectCode) -> &'static str {
     code.as_str()
 }
 
-fn book_level(level: Option<Level<i64, u64>>) -> Option<BookLevel> {
+fn book_level(level: Option<&Level<i64, u64>>) -> Option<BookLevel> {
     level.map(|level| BookLevel {
         price_ticks: level.price,
         quantity_lots: level.quantity,
@@ -446,6 +445,72 @@ mod tests {
     }
 
     #[test]
+    fn only_live_orders_survive_projection_and_legacy_restore() {
+        use crate::engine::CancelRequest;
+        let mut engine = MatchingSymbolEngine::new(Symbol::from("BTC-USD"));
+        let mut projection = EventProjection::new(0, 0);
+        let maker = order("rest", Side::Sell, 100, 3);
+        let (ack, events) = engine.submit_collecting(&maker, 1);
+        projection
+            .project_submit(&mut engine, &maker, 1, 1, &ack, events)
+            .unwrap();
+        let mut taker = order("take", Side::Buy, 100, 1);
+        taker.time_in_force = TimeInForce::Fok;
+        let (ack, events) = engine.submit_collecting(&taker, 2);
+        // Both sides must still be attributable until the fill and done reports exist.
+        let legacy = engine.checkpoint();
+        assert_eq!(legacy.orders.len(), 2);
+        let batch = projection
+            .project_submit(&mut engine, &taker, 2, 2, &ack, events)
+            .unwrap();
+        assert_eq!(batch.private_reports.len(), 4);
+        let active = engine.checkpoint();
+        assert_eq!(active.orders.len(), 1);
+        let maker_id = active.orders[0].order_id;
+        assert_eq!(active.orders[0].request_id, maker.request_id);
+        let mut restored = MatchingSymbolEngine::restore_checkpoint(legacy.clone(), 2).unwrap();
+        assert_eq!(restored.checkpoint(), active);
+        let mut duplicate = legacy;
+        duplicate.orders.push(duplicate.orders[1].clone());
+        assert!(MatchingSymbolEngine::restore_checkpoint(duplicate, 2).is_err());
+        let cancel = CancelRequest {
+            symbol: maker.symbol,
+            request_id: RequestId::from("cancel"),
+            participant: maker.participant,
+            order_id: maker_id,
+        };
+        let (ack, events) = restored.cancel_collecting(&cancel, 3);
+        let batch = projection
+            .project_cancel(&mut restored, &cancel, 3, 3, &ack, events)
+            .unwrap();
+        assert_eq!(batch.private_reports.len(), 2);
+        assert!(restored.checkpoint().orders.is_empty());
+        assert!(matches!(
+            restored.cancel(&cancel, 4),
+            CancelAck::Rejected {
+                code: CancelRejectCode::OrderNotFound
+            }
+        ));
+    }
+
+    #[test]
+    fn unfilled_ioc_orders_do_not_accumulate_between_checkpoints() {
+        let mut engine = MatchingSymbolEngine::new(Symbol::from("BTC-USD"));
+        let mut projection = EventProjection::new(0, 0);
+        for sequence in 1..=1000 {
+            let mut ioc = order(&format!("ioc-{sequence}"), Side::Buy, 100, 1);
+            ioc.time_in_force = TimeInForce::Ioc;
+            let (ack, events) = engine.submit_collecting(&ioc, sequence);
+            assert!(matches!(ack, SubmitAck::Accepted { .. }));
+            let batch = projection
+                .project_submit(&mut engine, &ioc, sequence, 1, &ack, events)
+                .unwrap();
+            assert_eq!(batch.private_reports.len(), 2);
+        }
+        assert!(engine.checkpoint().orders.is_empty());
+    }
+
+    #[test]
     fn sweep_over_broadcast_capacity_collects_all_events() {
         let mut engine = MatchingSymbolEngine::new(Symbol::from("BTC-USD"));
         for level in 0..1024 {
@@ -462,7 +527,7 @@ mod tests {
         };
         let (ack, events) = engine.submit_collecting(&sweep, 1);
         let batch = projection
-            .project_submit(&engine, &sweep, 1, 42, &ack, events)
+            .project_submit(&mut engine, &sweep, 1, 42, &ack, events)
             .expect("sweeping > broadcast capacity must collect every event");
 
         // 1024 trades + 1024 level changes + 1024 BBO changes.
@@ -478,6 +543,7 @@ mod tests {
         }
         // Ack + 2048 fill reports (taker/maker) + 1024 maker done + taker done.
         assert_eq!(batch.private_reports.len(), 1 + 2048 + 1024 + 1);
+        assert!(engine.checkpoint().orders.is_empty());
     }
 
     #[test]
@@ -502,7 +568,7 @@ mod tests {
         let mut projection = EventProjection::new(0, btc_engine.engine_sequence());
         let (ack, events) = btc_engine.submit_collecting(&taker, 1);
         let batch = projection
-            .project_submit(&btc_engine, &taker, 1, 2, &ack, events)
+            .project_submit(&mut btc_engine, &taker, 1, 2, &ack, events)
             .expect("project");
         assert_eq!(batch.private_reports[0].report_index, 0);
         assert!(

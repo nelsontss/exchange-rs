@@ -136,7 +136,7 @@ impl<E: SymbolEngine> SymbolActor<E> {
             ActorCommand::Submit(order, reply) => {
                 let (ack, events) = self.engine.submit_collecting(&order, record.symbol_seq);
                 let result = self.event_projection.project_submit(
-                    &self.engine,
+                    &mut self.engine,
                     &order,
                     record.symbol_seq,
                     record.ts,
@@ -149,7 +149,7 @@ impl<E: SymbolEngine> SymbolActor<E> {
             ActorCommand::Cancel(cancel, reply) => {
                 let (ack, events) = self.engine.cancel_collecting(&cancel, record.symbol_seq);
                 let result = self.event_projection.project_cancel(
-                    &self.engine,
+                    &mut self.engine,
                     &cancel,
                     record.symbol_seq,
                     record.ts,

@@ -216,8 +216,7 @@ REST errors always use one envelope:
 }
 ```
 
-`request_id` is echoed when the request carried one. `details` may be present
-on `order_not_active`.
+`request_id` is echoed when the request carried one.
 
 | HTTP | `code` | Meaning |
 | --- | --- | --- |
@@ -225,12 +224,11 @@ on `order_not_active`.
 | 401 | `unauthorized` | missing/invalid/expired token or invalid refresh token |
 | 401 | `invalid_credentials` | wrong username or password |
 | 403 | `forbidden` | token lacks the required scope |
-| 404 | `order_not_found` | no order with that id for this participant |
+| 404 | `order_not_found` | no visible order with that ID, or no live order for cancellation |
 | 404 | `client_not_found` | OAuth client does not exist or is not owned by the caller |
 | 404 | `unknown_symbol` | symbol does not exist (path endpoints) |
 | 409 | `username_taken` | registration username already exists |
 | 409 | `request_id_conflict` | same `request_id` reused with a different payload |
-| 409 | `order_not_active` | cancel target is already filled or cancelled |
 | 422 | `unknown_symbol` | submit for a symbol that does not exist |
 | 422 | `symbol_halted` | symbol is not accepting orders |
 | 422 | `invalid_price` | price is malformed, off-tick or out of range |
@@ -353,9 +351,11 @@ The `200` confirms that the live order was cancelled and carries the order's
 submitted terms, not execution state. The cancelled quantity and cancel `done`
 report are delivered on the private WebSocket.
 
-Errors: `404 order_not_found`, `409 order_not_active`. Returning the original `200` for
-a repeated `request_id` is planned, pending gateway idempotency. A new `request_id` against a terminal order returns
-`409 order_not_active` with `details.status`.
+Cancel requires a live order owned by the caller. Filled, cancelled, unknown
+and other participants’ orders all return `404 order_not_found`. The private
+reject report uses the same code. This includes repeat cancellations until
+gateway idempotency is implemented. A partially filled resting order can still
+be cancelled. Completed orders remain queryable under the history retention policy.
 
 ### 4.4 Query orders
 

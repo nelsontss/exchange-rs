@@ -93,7 +93,7 @@ async fn reopen_restores_fills_order_ids_and_registry() {
                 .await
                 .expect("cancel reply")
         ),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 
     let next = accepted(
@@ -141,7 +141,7 @@ async fn cancel_survives_reopen() {
                 .await
                 .expect("cancel reply")
         ),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 }
 

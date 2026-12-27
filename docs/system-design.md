@@ -305,8 +305,11 @@ merges by `(ts, pod, symbol_seq)`.
   `symbol_seq` + `ts`, append it to the active WAL segment, `sync_data`, apply,
   reply. Group commit is a future throughput optimization.
 - **Ack after fsync and apply.** Never before.
+- **Order lifetime**: after projecting the command’s execution reports, retire
+  metadata for every completed order in live processing and replay. Later
+  cancels return `order_not_found`. PostgreSQL history expires independently.
 - **Checkpoint** per symbol at an actor barrier (format v3): engine state,
-  order registry, `last_symbol_seq`, `last_public_offset`, and the Kafka
+  live order registry, `last_symbol_seq`, `last_public_offset`, and the Kafka
   position `{topic, partition, offset}` of the checkpointed sequence. The actor
   rotates the WAL segment and hands an immutable snapshot to the async
   Snapshotter, which atomically PUTs a versioned/CRC-checked object to the

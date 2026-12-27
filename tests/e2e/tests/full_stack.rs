@@ -313,8 +313,8 @@ async fn run_scenario() -> Result<(), String> {
         json!({"request_id": "req-005", "symbol": "BTC-USD"}),
     )
     .await?;
-    assert_eq!(status, StatusCode::CONFLICT, "cancel terminal: {body}");
-    assert_eq!(body["error"]["code"], "order_not_active");
+    assert_eq!(status, StatusCode::NOT_FOUND, "cancel terminal: {body}");
+    assert_eq!(body["error"]["code"], "order_not_found");
 
     let (status, body) = post_order(
         &client,
@@ -493,7 +493,7 @@ async fn run_scenario() -> Result<(), String> {
     assert!(acct1.iter().any(|report| matches!(
         &report.kind,
         Some(private_report_envelope::Kind::Reject(reject))
-            if reject.request_id == "req-005" && reject.code == "order_not_active"
+            if reject.request_id == "req-005" && reject.code == "order_not_found"
     )));
     assert!(acct1.iter().any(|report| matches!(
         &report.kind,

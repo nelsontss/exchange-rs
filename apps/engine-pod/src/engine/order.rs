@@ -123,10 +123,8 @@ pub enum CancelAck {
 pub enum CancelRejectCode {
     /// No such symbol exists on this pod.
     UnknownSymbol,
-    /// No order with that id belongs to this participant on this symbol.
+    /// No live order with that id belongs to this participant on this symbol.
     OrderNotFound,
-    /// The order is no longer live.
-    OrderNotActive,
 }
 
 impl CancelRejectCode {
@@ -135,7 +133,6 @@ impl CancelRejectCode {
         match self {
             Self::UnknownSymbol => "unknown_symbol",
             Self::OrderNotFound => "order_not_found",
-            Self::OrderNotActive => "order_not_active",
         }
     }
 }

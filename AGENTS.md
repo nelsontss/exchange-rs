@@ -122,7 +122,10 @@ replays the WAL/Kafka tail per command from the checkpoint. Public consumers
 dedupe by `(symbol, offset)`; the private WS hub drops duplicate/stale reports
 using per-`(participant, symbol)` monotonic `(command_seq, report_index)`
 watermarks, and clients still dedupe by global `event_id`/`fill_id` across
-restarts. Recovery replay can duplicate public events and private reports
+restarts. Keep order metadata through report projection, then remove all matching-engine
+`Done` IDs in live processing and replay. Checkpoints retain live orders only.
+Completed orders return `order_not_found` on cancellation, independently of
+PostgreSQL history retention. Recovery replay can duplicate public events and private reports
 (at-least-once to Kafka). Public snapshots are computed on demand by the actor at a command boundary
 (authoritative `SymbolEngine` book + `latest_command_seq` + actor
 `public_offset`) and bundled into one `PublicBookSnapshot` response; snapshot

@@ -136,7 +136,7 @@ async fn checkpoint_only_recovery_restores_orders_fills_book_and_ids() {
                 .await
                 .expect("cancel reply")
         ),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 
     // Maker has 2 lots left: buying 2 fills it.
@@ -152,7 +152,7 @@ async fn checkpoint_only_recovery_restores_orders_fills_book_and_ids() {
                 .await
                 .expect("cancel reply")
         ),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
 
     // Resting order and order id sequence survived the checkpoint.
@@ -229,7 +229,7 @@ async fn checkpoint_plus_wal_tail_replays_commands_after_checkpoint() {
                 .await
                 .expect("cancel tail order"),
         ),
-        CancelRejectCode::OrderNotActive
+        CancelRejectCode::OrderNotFound
     );
     let cancelled_order = cancelled(
         pod.cancel(cancel_request("alice", 1))

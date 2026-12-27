@@ -186,6 +186,5 @@ fn cancel_reject_code(code: CancelRejectCode) -> cancel_rejection::Code {
     match code {
         CancelRejectCode::UnknownSymbol => cancel_rejection::Code::UnknownSymbol,
         CancelRejectCode::OrderNotFound => cancel_rejection::Code::OrderNotFound,
-        CancelRejectCode::OrderNotActive => cancel_rejection::Code::OrderNotActive,
     }
 }

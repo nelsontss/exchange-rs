@@ -33,7 +33,7 @@ pub(crate) struct OrderCheckpointRecord {
     pub time_in_force: TimeInForce,
 }
 
-/// Metadata for one live or terminal order in the registry.
+/// Metadata for a live order or one awaiting its final execution reports.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OrderMetadata {
     pub participant: ParticipantId,
@@ -63,6 +63,8 @@ pub(crate) trait SymbolEngine: Send + 'static {
     ) -> (CancelAck, Vec<EngineEvent<i64, u64>>) {
         (self.cancel(cancel, command_seq), Vec::new())
     }
+    /// Release metadata only after the command's reports have been built.
+    fn retire_completed(&mut self, _events: &[EngineEvent<i64, u64>]) {}
     fn engine_sequence(&self) -> u64 {
         0
     }
