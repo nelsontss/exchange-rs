@@ -363,6 +363,11 @@ Order query endpoints are served by `private-market-data` and require the
 `read` scope. Only the authenticated participant's own orders are visible;
 another participant's order id returns `404 order_not_found`.
 
+Open and partially filled orders remain available. Filled and cancelled orders
+are eligible for cleanup 24 hours after closure by default, including user and
+simulator orders. They can remain visible until the next cleanup batch.
+Removed orders disappear from lists and return `404 order_not_found` by ID.
+
 `GET /v1/orders/{order_id}?symbol={symbol}` returns one order object. `symbol`
 is required because order ids are assigned per symbol.
 

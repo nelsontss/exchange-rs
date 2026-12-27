@@ -160,14 +160,20 @@ symbols.
 
 Schema migrations live under `apps/private-market-data/migrations/` and are
 applied idempotently on startup (`sqlx::raw_sql`) into schema `private_history`.
-The only table is `private_history.orders`:
+The order read model is stored in `private_history.orders`. The separate
+`private_history.projection_watermarks` table tracks the highest applied
+`(command_seq, report_index)` per `(participant_id, symbol)` in the same
+transaction. The migration seeds these positions once from existing orders
+before cleanup. Preserve the watermarks across restarts and Kafka offset
+resets. A full rebuild requires a fresh projection including fresh watermarks.
+Stop older history writers before upgrading so they cannot bypass these checks.
 
 ```text
 private_history.orders
   participant_id, symbol, order_id (primary key)
   request_id, side, price_ticks, quantity_lots, time_in_force
   status, filled_lots, remaining_lots
-  created_ts_micros, updated_ts_micros
+  created_ts_micros, updated_ts_micros, closed_ts_micros
   last_command_seq, last_report_index
 ```
 
@@ -187,6 +193,25 @@ Materialization rules (one transaction per report):
 - Individual fills and raw private reports are not persisted; `GET /v1/fills`
   is not part of the contract. `fill_id` remains in live WS `fill` messages for
   client correlation/dedupe.
+
+## Private history retention
+
+A worker starts immediately and then sleeps between cycles. Each cycle uses
+one database-clock cutoff. The first terminal report sets the closure time.
+Existing terminal rows use their final update timestamp. An indexed query
+locks eligible filled and cancelled rows with `FOR UPDATE SKIP LOCKED` and
+deletes each batch in one statement. Open and partially filled orders never
+qualify. Locks, outages or a backlog can delay cleanup. Errors retry next cycle.
+Deletion covers all participants and is permanent for the read model.
+Back up history before the first deployment if older rows are needed.
+
+| Setting | Default |
+| --- | ---: |
+| `PRIVATE_DATA_CLOSED_ORDER_RETENTION_HOURS` | 24 |
+| `HISTORY_CLEANUP_INTERVAL_SECONDS` | 300 |
+| `HISTORY_CLEANUP_BATCH_SIZE` | 1000 |
+| `HISTORY_CLEANUP_BATCH_DELAY_MS` | 100 |
+| `HISTORY_CLEANUP_MAX_BATCHES` | 20 |
 
 ## REST order queries
 

@@ -44,10 +44,14 @@ For hot reload against local services, run `npm ci --prefix apps/exchange-ui`
 once, then `./scripts/dev.sh ui` (Vite on port 5173). See the
 [Exchange UI guide](apps/exchange-ui/README.md) for configuration and tests.
 
-For a single-host free/self-hosted deployment (Oracle Always Free VM,
-local or R2 checkpoints, Caddy or Cloudflare Tunnel), see
-[docs/deployment.md](docs/deployment.md) and `compose.prod.yaml`. Pushes to
-`main` deploy over SSH after CI succeeds via `.github/workflows/deploy.yml`.
+## Deployment
+
+The [AWS demo](docs/deployment.md#aws-demo) runs on an ARM64 EC2 instance.
+GitHub Actions builds and publishes the release after CI passes on `main`
+or on demand. The workflow summary links to the current public terminal.
+
+See the [deployment guide](docs/deployment.md) for AWS setup, storage,
+budget controls and the alternative self-hosted Docker Compose workflow.
 
 ## Repository layout
 

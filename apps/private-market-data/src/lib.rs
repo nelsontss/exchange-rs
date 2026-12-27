@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod hub;
 mod ingest;
+mod retention;
 mod store;
 
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use tokio::task::JoinHandle;
 pub use api::router;
 pub use config::PrivateDataConfig;
 pub use hub::Hub;
+pub use retention::RetentionConfig;
 pub use store::{OrderQueries, PrivateHistoryStore};
 
 /// Starts the always-on Kafka consumer assigned at current end offsets.

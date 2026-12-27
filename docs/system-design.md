@@ -379,7 +379,9 @@ That is the explicit trade.
   The live stream remains live-only; a separate durable consumer projects
   reports idempotently into PostgreSQL `private_history.orders` (status,
   filled/remaining aggregates) and serves authenticated `GET /v1/orders*`
-  queries for REST reconciliation. No fills table or `/v1/fills` resource is
+  queries for REST reconciliation. Terminal orders expire after 24 hours by
+  default. Per-participant, per-symbol PostgreSQL projection watermarks outlive
+  expired rows and prevent acknowledgement replay from recreating them. No fills table or `/v1/fills` resource is
   persisted; clients dedupe live reports by `event_id`/`fill_id` across
   reconnects/restarts.
 - **Rejects** are logged in the local WAL before apply; engine-level rejections

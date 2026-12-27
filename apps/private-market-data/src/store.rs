@@ -150,7 +150,7 @@ pub trait OrderQueries: Send + Sync {
 /// PostgreSQL-backed private-history read model.
 #[derive(Clone)]
 pub struct PrivateHistoryStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 impl PrivateHistoryStore {
@@ -161,12 +161,22 @@ impl PrivateHistoryStore {
             .connect(database_url)
             .await
             .map_err(|error| format!("connect to private history PostgreSQL: {error}"))?;
-        for migration in [include_str!("../migrations/0001_private_history.sql")] {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        // Serialize concurrent replica startup, including first-time watermark seeding.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('private_history.migrations'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for migration in [
+            include_str!("../migrations/0001_private_history.sql"),
+            include_str!("../migrations/0002_retention.sql"),
+        ] {
             sqlx::raw_sql(migration)
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|error| format!("apply private history schema: {error}"))?;
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(Self { pool })
     }
 
@@ -185,6 +195,26 @@ impl PrivateHistoryStore {
         }
 
         let mut tx = self.pool.begin().await?;
+        // A replayed Ack must not recreate a row removed by retention. Kafka
+        // orders reports per participant and symbol, not across participants.
+        let advanced = sqlx::query(
+            "INSERT INTO private_history.projection_watermarks AS w
+                 (participant_id, symbol, command_seq, report_index)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (participant_id, symbol) DO UPDATE
+             SET command_seq = EXCLUDED.command_seq, report_index = EXCLUDED.report_index
+             WHERE (w.command_seq, w.report_index) < (EXCLUDED.command_seq, EXCLUDED.report_index)",
+        )
+        .bind(&report.participant)
+        .bind(&report.symbol)
+        .bind(command_seq)
+        .bind(report_index)
+        .execute(&mut *tx)
+        .await?;
+        if advanced.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(());
+        }
         match kind {
             private_report_envelope::Kind::Ack(ack) => {
                 let order = ack
@@ -245,6 +275,7 @@ impl PrivateHistoryStore {
                          remaining_lots = GREATEST(quantity_lots - (filled_lots + $4), 0), \
                          status = CASE WHEN filled_lots + $4 >= quantity_lots \
                                        THEN 'filled' ELSE 'partially_filled' END, \
+                         closed_ts_micros = CASE WHEN filled_lots + $4 >= quantity_lots THEN $5 END, \
                          updated_ts_micros = $5, \
                          last_command_seq = $6, \
                          last_report_index = $7 \
@@ -277,7 +308,7 @@ impl PrivateHistoryStore {
                     "UPDATE private_history.orders \
                      SET status = 'cancelled', \
                          remaining_lots = GREATEST(quantity_lots - filled_lots, 0), \
-                         updated_ts_micros = $4, \
+                         closed_ts_micros = $4, updated_ts_micros = $4, \
                          last_command_seq = $5, \
                          last_report_index = $6 \
                      WHERE participant_id = $1 AND symbol = $2 AND order_id = $3 \
@@ -310,6 +341,8 @@ impl PrivateHistoryStore {
                      SET status = $4, \
                          filled_lots = $5, \
                          remaining_lots = $6, \
+                         closed_ts_micros = CASE WHEN status IN ('filled', 'cancelled') \
+                             THEN COALESCE(closed_ts_micros, updated_ts_micros) ELSE $7 END, \
                          updated_ts_micros = $7, \
                          last_command_seq = $8, \
                          last_report_index = $9 \
@@ -589,5 +622,139 @@ mod tests {
             validate_report_header(&bad),
             Err(StoreError::InvalidReport(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty, disposable PRIVATE_HISTORY_TEST_DATABASE_URL"]
+    async fn retention_survives_migration_restart_and_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::RetentionConfig;
+        let url = std::env::var("PRIVATE_HISTORY_TEST_DATABASE_URL")?;
+        let pool = PgPool::connect(&url).await?;
+        // Refuse to touch a database already containing private history.
+        sqlx::query("CREATE SCHEMA private_history")
+            .execute(&pool)
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/0001_private_history.sql"))
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO private_history.orders VALUES
+            ('alice','BTC-USD',1,'old','buy',100,10,'gtc','filled',10,0,100,200,2,2)",
+        )
+        .execute(&pool)
+        .await?;
+        let store = PrivateHistoryStore::connect_and_migrate(&url).await?;
+        let config = RetentionConfig::parse(|key| {
+            matches!(
+                key,
+                "HISTORY_CLEANUP_BATCH_SIZE" | "HISTORY_CLEANUP_MAX_BATCHES"
+            )
+            .then(|| "1".into())
+        })?;
+        assert_eq!(store.cleanup_cycle(config).await?, 1);
+        store.apply_report(&ack("1", 10)).await?;
+        assert!(
+            store
+                .find_order_inner("alice", "BTC-USD", 1)
+                .await?
+                .is_none()
+        );
+
+        // A different participant can use a lower position on the same symbol.
+        let mut other = ack("2", 10);
+        other.participant = "bob".into();
+        store.apply_report(&other).await?;
+        let mut partial = fill("2", 3);
+        partial.participant = "bob".into();
+        store.apply_report(&partial).await?;
+        store.apply_report(&partial).await?;
+
+        for id in 3..=6 {
+            let mut report = ack(&id.to_string(), 10);
+            report.command_seq = id;
+            store.apply_report(&report).await?;
+        }
+        let mut full = fill("3", 10);
+        full.command_seq = 7;
+        store.apply_report(&full).await?;
+        let mut cancelled = done("4", DoneReason::Cancelled, 0, 10);
+        cancelled.command_seq = 7;
+        store.apply_report(&cancelled).await?;
+        let mut recent = done("5", DoneReason::Filled, 10, 0);
+        recent.command_seq = 8;
+        recent.ts_micros =
+            sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM now()) * 1000000)::bigint")
+                .fetch_one(&pool)
+                .await?;
+        store.apply_report(&recent).await?;
+
+        // Invalid reports roll back their watermark together with the failed update.
+        let mut bad = fill("6", 0);
+        bad.command_seq = 10;
+        assert!(store.apply_report(&bad).await.is_err());
+        let mut valid = ack("7", 10);
+        valid.command_seq = 9;
+        store.apply_report(&valid).await?;
+
+        // Both CancelAck and Done close the same order. A later Done must
+        // not move the retention deadline forward.
+        let mut cancel = ack("8", 10);
+        cancel.command_seq = 10;
+        store.apply_report(&cancel).await?;
+        let Some(private_report_envelope::Kind::Ack(info)) = cancel.kind.take() else {
+            unreachable!()
+        };
+        cancel.command_seq = 11;
+        cancel.kind = Some(private_report_envelope::Kind::CancelAck(
+            exchange_proto::exchange::v1::CancelAckReport {
+                request_id: "cancel".into(),
+                order: info.order,
+            },
+        ));
+        store.apply_report(&cancel).await?;
+        let mut late = done("8", DoneReason::Cancelled, 0, 10);
+        late.command_seq = 11;
+        late.ts_micros = recent.ts_micros;
+        store.apply_report(&late).await?;
+
+        let mut lock = pool.begin().await?;
+        sqlx::query("SELECT * FROM private_history.orders WHERE order_id = 3 FOR UPDATE")
+            .execute(&mut *lock)
+            .await?;
+        assert_eq!(store.cleanup_cycle(config).await?, 1);
+        assert_eq!(store.cleanup_cycle(config).await?, 1);
+        assert_eq!(store.cleanup_cycle(config).await?, 0);
+        lock.rollback().await?;
+        assert_eq!(store.cleanup_cycle(config).await?, 1);
+        drop(store);
+        let store = PrivateHistoryStore::connect_and_migrate(&url).await?;
+        for (id, seq) in [(3, 3), (4, 4), (8, 10)] {
+            let mut replay = ack(&id.to_string(), 10);
+            replay.command_seq = seq;
+            store.apply_report(&replay).await?;
+            assert!(
+                store
+                    .find_order_inner("alice", "BTC-USD", id)
+                    .await?
+                    .is_none()
+            );
+        }
+        assert_eq!(store.cleanup_cycle(config).await?, 0);
+        let remaining: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT order_id, status, filled_lots FROM private_history.orders ORDER BY order_id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            remaining,
+            vec![
+                (2, "partially_filled".into(), 3),
+                (5, "filled".into(), 10),
+                (6, "open".into(), 0),
+                (7, "open".into(), 0)
+            ]
+        );
+        Ok(())
     }
 }
