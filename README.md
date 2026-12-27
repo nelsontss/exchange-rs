@@ -1,5 +1,7 @@
 # exchange-rs
 
+[Explore the project and launch the live demo](https://nelsontss.github.io/exchange-rs/)
+
 A mock exchange in Rust, built on [`matching-engine-rs`](https://crates.io/crates/matching-engine-rs).
 
 Status: early. The architecture and client API are in

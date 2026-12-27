@@ -1,0 +1,78 @@
+name: Exchange showcase
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [AWS exchange]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+concurrency:
+  group: exchange-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.repository_id == '1496737177' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '36697946' &&
+      github.triggering_actor == 'nelsontss' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.actor.id == 36697946 &&
+        github.event.workflow_run.triggering_actor.id == 36697946))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      publish: ${{ steps.site.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_EXCHANGE_ROLE }}
+          aws-region: us-east-1
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::${{ vars.AWS_EXCHANGE_BUCKET }}/status"}]}
+      - id: site
+        env:
+          BUCKET: ${{ vars.AWS_EXCHANGE_BUCKET }}
+        run: |
+          set -euo pipefail
+          aws s3 cp "s3://$BUCKET/status" status --only-show-errors
+          read -r release url <status
+          [[ "$release" =~ ^[0-9]+-[0-9]+$ && "$url" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]
+          jq -n --arg origin "$url" --arg version "$(git rev-parse HEAD:showcase)" \
+            '{origin:$origin,version:$version}' >showcase/live.json
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
+             curl -fsS --max-time 15 "https://nelsontss.github.io/exchange-rs/live.json?t=$GITHUB_RUN_ID" | cmp -s - showcase/live.json; then
+            exit 0
+          fi
+          echo "publish=true" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.site.outputs.publish == 'true'
+        with:
+          path: showcase
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

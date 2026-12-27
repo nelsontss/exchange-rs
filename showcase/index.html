@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Explore Nelson Sousa’s distributed Rust exchange, from the live trading terminal to the matching engine and recovery design."
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>Exchange.rs · Nelson Sousa</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="status.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="./"
+          ><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M1 14 12 3h19l-7 7H14l-4 4zM31 18 20 29H1l7-7h10l4-4zM10 19l6-6h7l-6 6z"
+            /></svg
+          >Exchange<span>.rs</span></a
+        >
+        <nav>
+          <a href="#architecture">Architecture</a
+          ><a href="https://github.com/nelsontss/exchange-rs">GitHub ↗</a>
+        </nav>
+      </div>
+    </header>
+    <main>
+      <section class="hero">
+        <div class="wrap split">
+          <div>
+            <span id="status" role="status">Checking exchange</span>
+            <h1>A distributed<br />exchange built<br />in <em>Rust.</em></h1>
+            <p>
+              Watch bots trade in real time, place simulated orders and follow
+              every fill in a live order book.
+            </p>
+            <a role="link" id="launch" aria-disabled="true"
+              >Launch live exchange <span aria-hidden="true">↗</span></a
+            >
+            <small id="message">Simulated trading only. No real funds.</small>
+            <noscript
+              >Enable JavaScript to check availability and launch the
+              demo.</noscript
+            >
+          </div>
+          <figure>
+            <a
+              href="terminal.png"
+              aria-label="View full-size trading terminal screenshot"
+              ><img
+                src="terminal.png"
+                width="1440"
+                height="910"
+                alt="Exchange.rs BTC-USD terminal showing candlesticks, market depth, order entry and recent trades"
+            /></a>
+            <figcaption>
+              <span>BTC-USD &nbsp;/&nbsp; Terminal preview</span
+              ><a href="terminal.png">Full size ↗</a>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section class="wrap" id="architecture">
+        <div class="bar">
+          <h2>Inside the exchange</h2>
+          <a
+            href="https://github.com/nelsontss/exchange-rs/blob/main/docs/system-design.md"
+            >System design ↗</a
+          >
+        </div>
+        <ol>
+          <li>
+            <span>01 &nbsp; / &nbsp; REST + gRPC</span>
+            <h3>Order gateway</h3>
+            <p>
+              The gateway verifies your token, checks the price and quantity,
+              then routes the order to the engine for that market.
+            </p>
+          </li>
+          <li>
+            <span>02 &nbsp; / &nbsp; Rust</span>
+            <h3>Matching engine</h3>
+            <p>
+              One writer per market sequences orders and saves each command to
+              disk before matching. Checkpoints let the engine recover after a
+              restart.
+            </p>
+          </li>
+          <li>
+            <span>03 &nbsp; / &nbsp; Kafka + PostgreSQL</span>
+            <h3>Market data</h3>
+            <p>
+              Public book updates and private fills travel over separate
+              WebSocket streams. The chart builds longer intervals from
+              one-minute candles.
+            </p>
+          </li>
+        </ol>
+      </section>
+    </main>
+    <footer class="wrap bar">
+      <a href="https://github.com/nelsontss">Built by Nelson Sousa ↗</a
+      ><a href="https://github.com/nelsontss/exchange-rs/blob/main/docs/api.md"
+        >API reference ↗</a
+      >
+    </footer>
+  </body>
+</html>

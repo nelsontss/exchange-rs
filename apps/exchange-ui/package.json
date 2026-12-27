@@ -8,7 +8,7 @@
     "test": "vitest run src",
     "preview": "vite preview",
     "test:browser": "playwright test",
-    "test:smoke": "UI_PREVIEW=1 playwright test accessibility.spec.ts",
+    "test:smoke": "UI_PREVIEW=1 playwright test accessibility.spec.ts showcase.spec.ts",
     "format:check": "prettier --check src tests index.html *.json *.ts"
   },
   "dependencies": {

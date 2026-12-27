@@ -11,6 +11,22 @@ on `main`. The workflow also runs after successful CI on pushes to `main`.
 Open the terminal link in the successful run summary. The Cloudflare Quick
 Tunnel URL can change after a restart.
 
+### GitHub Pages showcase
+
+Share [the showcase](https://nelsontss.github.io/exchange-rs/) as the stable
+portfolio link. Select GitHub Actions as the Pages source. The owner-only
+[showcase workflow](../.github/workflows/showcase.yml) reads the verified
+tunnel address from the private S3 status object with a read-only session.
+It publishes only `showcase/` with a generated `live.json` after successful
+AWS releases. A scheduled check every 15 minutes picks up tunnel changes
+after restarts and skips unchanged deployments. Scheduled runs can be delayed.
+Run **Exchange showcase** manually on main to refresh immediately.
+
+The visible page checks the public BTC-USD book every 30 seconds. A failed
+check disables launch but leaves the preview and documentation available.
+This checks market data availability only. If the Pages hostname changes,
+update the workflow, links, smoke test and Nginx CORS origin together.
+
 ### First deployment
 
 1. Review the [AWS setup and costs](../deploy/aws/README.md). In AWS CloudShell,
