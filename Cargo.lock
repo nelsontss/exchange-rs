@@ -638,6 +638,7 @@ dependencies = [
  "crossbeam-channel",
  "exchange-domain",
  "exchange-proto",
+ "exchange-telemetry",
  "futures-util",
  "matching-engine-rs",
  "object_store",
@@ -734,6 +735,15 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "exchange-telemetry"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1268,6 +1278,7 @@ dependencies = [
  "ed25519-dalek",
  "exchange-auth",
  "exchange-domain",
+ "exchange-telemetry",
  "getrandom 0.3.4",
  "jsonwebtoken",
  "serde",
@@ -1499,6 +1510,7 @@ dependencies = [
  "exchange-api",
  "exchange-domain",
  "exchange-proto",
+ "exchange-telemetry",
  "futures-util",
  "orderbook-l2",
  "prost",
@@ -1519,6 +1531,7 @@ name = "market-simulator"
 version = "0.1.0"
 dependencies = [
  "exchange-domain",
+ "exchange-telemetry",
  "futures-util",
  "getrandom 0.3.4",
  "reqwest",
@@ -1720,6 +1733,7 @@ dependencies = [
  "exchange-auth",
  "exchange-domain",
  "exchange-proto",
+ "exchange-telemetry",
  "serde",
  "serde_json",
  "tokio",
@@ -1966,6 +1980,7 @@ dependencies = [
  "exchange-auth",
  "exchange-domain",
  "exchange-proto",
+ "exchange-telemetry",
  "futures-util",
  "prost",
  "rdkafka",

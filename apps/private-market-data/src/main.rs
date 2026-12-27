@@ -9,6 +9,7 @@ use private_market_data::{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
+    exchange_telemetry::start();
     let config = PrivateDataConfig::from_env()?;
     let retention = RetentionConfig::from_env()?;
     let verifier = Arc::new(JwksTokenVerifier::new(

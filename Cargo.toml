@@ -17,6 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
+exchange-telemetry = { path = "crates/exchange-telemetry" }
 exchange-api = { path = "crates/exchange-api" }
 exchange-auth = { path = "crates/exchange-auth" }
 exchange-domain = { path = "crates/exchange-domain" }

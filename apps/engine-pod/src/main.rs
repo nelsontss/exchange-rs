@@ -10,6 +10,7 @@ use tonic::transport::{Server, server::TcpIncoming};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
+    exchange_telemetry::start();
     let addr: SocketAddr = env::var("ENGINE_POD_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:50051".to_string())
         .parse()?;

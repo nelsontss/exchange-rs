@@ -119,6 +119,7 @@ impl Hub {
 
     /// Handles one decoded public event: dedupe, live fan-out, and book update.
     pub fn handle_event(&self, event: MarketEventEnvelope) {
+        exchange_telemetry::record();
         let Some(entry) = self.entries.get(&event.symbol).cloned() else {
             return;
         };

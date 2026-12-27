@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+exchange-telemetry.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

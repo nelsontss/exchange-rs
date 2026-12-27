@@ -10,6 +10,7 @@
     <meta name="referrer" content="no-referrer" />
     <title>Exchange.rs · Nelson Sousa</title>
     <link rel="stylesheet" href="style.css" />
+    <script src="architecture.js" defer></script>
     <script src="status.js" defer></script>
   </head>
   <body>
@@ -73,34 +74,61 @@
             >System design ↗</a
           >
         </div>
-        <ol>
-          <li>
-            <span>01 &nbsp; / &nbsp; REST + gRPC</span>
-            <h3>Order gateway</h3>
-            <p>
-              The gateway verifies your token, checks the price and quantity,
-              then routes the order to the engine for that market.
-            </p>
-          </li>
-          <li>
-            <span>02 &nbsp; / &nbsp; Rust</span>
-            <h3>Matching engine</h3>
-            <p>
-              One writer per market sequences orders and saves each command to
-              disk before matching. Checkpoints let the engine recover after a
-              restart.
-            </p>
-          </li>
-          <li>
-            <span>03 &nbsp; / &nbsp; Kafka + PostgreSQL</span>
-            <h3>Market data</h3>
-            <p>
-              Public book updates and private fills travel over separate
-              WebSocket streams. The chart builds longer intervals from
-              one-minute candles.
-            </p>
-          </li>
-        </ol>
+        <p class="hint">
+          Hover, tap or focus a component to trace its connections and inspect
+          its latest measurements. Click to pin the details.
+        </p>
+        <div class="explorer">
+          <div class="network">
+            <div class="bar">
+              <span>Service map</span
+              ><span id="sample">Waiting for metrics</span>
+            </div>
+            <div id="map" role="group" aria-label="Exchange architecture">
+              <svg aria-hidden="true" id="wires">
+                <defs>
+                  <marker
+                    id="arrow"
+                    markerWidth="6"
+                    markerHeight="6"
+                    refX="5"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0 0L6 3L0 6Z" fill="#50edbd" />
+                  </marker>
+                  <marker
+                    id="muted-arrow"
+                    markerWidth="5"
+                    markerHeight="5"
+                    refX="5"
+                    refY="2.5"
+                    orient="auto"
+                  >
+                    <path d="M0 0L5 2.5L0 5Z" fill="#7893a0" />
+                  </marker>
+                </defs>
+              </svg>
+            </div>
+            <div class="legend">
+              <span class="request">Request · caller to service</span>
+              <span class="stream">Async · producer to consumer</span>
+            </div>
+            <small>Rates are sampled over 10 seconds.</small>
+          </div>
+          <article id="inspector" aria-labelledby="component">
+            <button id="unpin" hidden>Unpin</button><span id="layer"></span>
+            <h3 id="component"></h3>
+            <p id="description"></p>
+            <div id="readings"></div>
+            <div id="connections"></div>
+            <a id="reference">View documentation ↗</a>
+          </article>
+        </div>
+        <noscript
+          >Explore the system design linked above for the complete
+          architecture.</noscript
+        >
       </section>
     </main>
     <footer class="wrap bar">

@@ -87,6 +87,7 @@ impl Hub {
 
     /// Routes one private report to connections for its participant only.
     pub fn route_report(&self, report: PrivateReportEnvelope) {
+        exchange_telemetry::record();
         let participant = ParticipantId::new(report.participant.clone());
         if participant.as_str().is_empty() {
             return;

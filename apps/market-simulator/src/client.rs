@@ -201,6 +201,7 @@ impl ApiClient {
         let mut refreshed = false;
         loop {
             let token = self.access_token().await.map_err(SubmitError::Transport)?;
+            exchange_telemetry::record();
             let response = match self
                 .http
                 .post(&url)
@@ -254,6 +255,7 @@ impl ApiClient {
                 Ok(token) => token,
                 Err(error) => return CancelOutcome::Transient(error),
             };
+            exchange_telemetry::record();
             let response = match self
                 .http
                 .post(&url)

@@ -1,0 +1,35 @@
+services:
+  identity:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/identity:/metrics
+  order-gateway:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/order-gateway:/metrics
+  engine-pod:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/engine-pod:/metrics
+  market-data:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/market-data:/metrics
+  private-market-data:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/private-market-data:/metrics
+  market-simulator:
+    environment:
+      EXCHANGE_METRICS_DIR: /metrics
+    volumes:
+      - ./.dev/metrics/market-simulator:/metrics
+  exchange-ui:
+    volumes:
+      - ./.dev/metrics/public:/showcase:ro
+      - ./showcase:/usr/share/nginx/html/showcase:ro

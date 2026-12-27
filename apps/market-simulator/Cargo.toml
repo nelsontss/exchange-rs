@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+exchange-telemetry.workspace = true
 exchange-domain.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true

@@ -55,6 +55,7 @@ silently following one.
 ```
 Cargo.toml            virtual workspace (edition 2024, resolver 3, shared lints/deps)
 crates/               reusable library crates
+  exchange-telemetry/ optional anonymous per-process operation rates for the local service map
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
   exchange-api/       client JSON message builders + shared WebSocket session helpers
@@ -73,6 +74,8 @@ tests/
   e2e/                ignored full-stack E2E crate (identity + gateway + pod + market-data + private-market-data + Kafka + S3 + Postgres)
 docs/                 system design and client API
 ```
+
+The [local service map](docs/local-dev.md#interactive-architecture-preview) uses `compose.metrics.yaml` and a host sampler. Keep metrics aggregate-only and off the matching I/O path. Never expose the Docker socket to the UI.
 
 The standalone `apps/exchange-ui` browser app uses npm and Vite. The terminal reads public market data, authenticates with identity, sends orders through the gateway and reads private orders and live reports from private-market-data. The markets directory uses configured symbols. Order history uses oldest-first opaque cursors. Keep one-time OAuth secrets out of caches, keep tokens in memory, scope order state to the session and symbol, and never retry writes automatically. Compose builds the UI from its own Dockerfile. Keep the Nginx proxy routes aligned with Vite and rebuild after changing `MARKET_DATA_SYMBOLS`. See [local setup](docs/local-dev.md#public-trading-terminal).
 

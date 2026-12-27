@@ -536,6 +536,44 @@ production. It exercises the Kafka protocol/client path and S3 API objects,
 not production HA, retention scale or security. The compose dependencies are
 local-development tooling, not a production deployment definition.
 
+## Interactive architecture preview
+
+With Docker Compose and Python 3.9+ on macOS or Linux, start the stack
+and leave the sampler running in the foreground:
+
+```sh
+docker compose -f compose.yaml -f compose.metrics.yaml --profile app up -d --build
+python3 scripts/showcase_metrics.py
+```
+
+Open [the local service map](http://localhost:3000/showcase/#architecture).
+Allow about 25 seconds for the first operation rates. Use the same
+`--project NAME` for the sampler if you set a custom Compose project name.
+Stop the sampler with Ctrl+C and run
+`docker compose -f compose.yaml -f compose.metrics.yaml --profile app down`.
+Run `python3 -B scripts/test_showcase_metrics.py` for the collector tests.
+
+The map uses solid arrows from request caller to destination, including
+JWKS lookups and book snapshot requests. Dashed arrows run from producer
+to consumer for asynchronous delivery, including background snapshots and
+recovery replay. Animation indicates the selected path, not current traffic.
+
+The optional overlay mounts a separate output directory per Rust process.
+Every ten seconds each process reports an aggregate rate measured over
+elapsed time. Identity and gateway count non-health requests, the engine
+counts live commands after application, the simulator counts outbound order
+and cancel attempts, and each live feed counts incoming messages before
+deduplication. Windows are independent. These rates are not additive.
+
+The host sampler reads Docker CPU (100% per core), memory and cumulative
+block I/O. It serves only numeric measurements, a timestamp and known service
+names through the read-only Nginx mount at `/showcase/metrics.json`.
+No Docker socket is mounted in a container. Rate files older than 25 seconds
+are ignored. The browser hides snapshots older than 35 seconds. The diagram
+shows the public ingress for context, even when running locally without a
+tunnel. Bootstrap jobs and developer tools such as Kafka UI are outside the
+trading path. The default stack and AWS deployment do not enable collection.
+
 ## Public trading terminal
 
 Use Node.js 22.12+ and npm. Start the stack and simulator as described above.

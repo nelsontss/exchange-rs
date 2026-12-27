@@ -120,6 +120,7 @@ impl<E: SymbolEngine> SymbolActor<E> {
             return false;
         };
         reply.send();
+        exchange_telemetry::record();
 
         self.committed_seq.store(self.last_seq, Ordering::Release);
         self.notify.notify_one();

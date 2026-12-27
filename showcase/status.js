@@ -13,19 +13,26 @@ async function read(url) {
   return response.json();
 }
 
+const localPreview =
+  ["localhost", "127.0.0.1"].includes(location.hostname) &&
+  location.pathname.startsWith("/showcase/");
+let metricsOrigin;
 let checking = false;
 async function check() {
   if (checking || document.hidden) return;
   checking = true;
+  metricsOrigin = undefined;
   try {
-    const { origin } = await read(
-      "./live.json?t=" + Math.floor(Date.now() / 30000),
-    );
+    const { origin } = localPreview
+      ? location
+      : await read("./live.json?t=" + Math.floor(Date.now() / 30000));
     if (
       typeof origin !== "string" ||
-      !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin)
+      (!localPreview &&
+        !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin))
     )
       throw new Error("Invalid origin");
+    metricsOrigin = origin;
     const book = await read(origin + "/v1/book/BTC-USD");
     if (
       book.symbol !== "BTC-USD" ||
@@ -47,8 +54,23 @@ async function check() {
       "Retrying automatically. You can still explore the preview.";
   } finally {
     checking = false;
+    refreshMetrics(metricsOrigin);
   }
 }
 check();
 setInterval(check, 30000);
 document.addEventListener("visibilitychange", check);
+
+async function refreshMetrics(origin) {
+  if (document.hidden) return;
+  let snapshot;
+  try {
+    if (origin) snapshot = await read(origin + "/showcase/metrics.json");
+  } catch {
+    // Metrics are optional and cannot affect the trading link.
+  }
+  if (origin === metricsOrigin) renderSnapshot(snapshot);
+}
+setInterval(() => {
+  if (!checking) refreshMetrics(metricsOrigin);
+}, 10000);
