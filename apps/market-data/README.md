@@ -14,7 +14,10 @@ No private reports, no authentication and no order-gateway coupling.
 apps/market-data/
   migrations/
     0001_market_history.sql  market_history.trades schema + time index
+    0002_minute_candles.sql  minute backfill, durable offsets and expiry indexes
   src/
+    retention.rs            bounded cleanup for trades and minutes
+    sql/                    trade projection and OHLCV queries
     main.rs                 tracing, config, PostgreSQL init, Kafka consumers, axum server
     lib.rs                  module wiring + public startup helpers
     config.rs               env config defaults/validation
@@ -58,6 +61,17 @@ Local defaults live in [`dev.env`](dev.env).
 | `MARKET_DATA_SLOW_QUEUE` | `256` | bounded per-connection outbound queue |
 | `MARKET_DATA_IDLE_TIMEOUT_SECONDS` | `60` | WS idle timeout |
 | `MARKET_DATA_SNAPSHOT_TIMEOUT_MS` | `5000` | engine snapshot gRPC timeout |
+| `MARKET_DATA_TRADE_RETENTION_HOURS` | `24` | raw public trade window |
+| `MARKET_DATA_CANDLE_RETENTION_DAYS` | `365` | completed one-minute buckets |
+
+Set either retention period to `0` to disable its expiry. When both periods
+are finite, the candle window must cover the trade window. Keeping raw trades
+does not extend the candle API's history. Setting both periods to `0` skips
+the public cleanup worker.
+
+Cleanup uses the same `HISTORY_CLEANUP_*` settings as private history, with
+independent workers. Run `./scripts/test-history-retention.sh` from the repo
+root to test both projections with disposable PostgreSQL 17.
 
 ## Endpoints
 
@@ -80,9 +94,9 @@ The live Kafka consumer starts at boot assigned to all partitions at current
 end offsets. Duplicate offsets are ignored; lazy book loading filters buffered
 events by `command_seq`/`offset` against the engine snapshot. Slow WS consumers
 are closed with `1013 slow_consumer`. A separate durable history consumer uses
-a stable group (`MARKET_DATA_HISTORY_GROUP_ID`, earliest reset), inserts
-`Trade` rows with `ON CONFLICT (symbol, offset) DO NOTHING`, and commits Kafka
-offsets after DB writes; non-trade events advance offsets without writes.
+a stable group (`MARKET_DATA_HISTORY_GROUP_ID`, earliest reset), projects
+each new trade into both raw history and one-minute candles, then commits the
+Kafka offset. Durable per-symbol watermarks suppress replay after expiry.
 
 ## Local dev
 

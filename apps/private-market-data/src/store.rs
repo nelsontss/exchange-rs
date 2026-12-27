@@ -652,6 +652,11 @@ mod tests {
             )
             .then(|| "1".into())
         })?;
+        let unlimited = RetentionConfig::parse(|key| {
+            (key == "PRIVATE_DATA_CLOSED_ORDER_RETENTION_HOURS").then(|| "0".into())
+        })?;
+        assert!(!unlimited.enabled());
+        assert_eq!(store.cleanup_cycle(unlimited).await?, 0);
         assert_eq!(store.cleanup_cycle(config).await?, 1);
         store.apply_report(&ack("1", 10)).await?;
         assert!(

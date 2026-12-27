@@ -80,7 +80,7 @@ projected views. No component reads another component's mutable state.
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | ACL-isolated private reports for live WS delivery and durable PostgreSQL order projection |
 | Private market-data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `private_history.orders` read model queried by REST `GET /v1/orders*`; not on order command path |
 | Kafka → market-data/archive/replay | Kafka protocol, `market.events`, `engine.wal.commands` | TCP | live public consumer + durable Trade history consumer, archive/replay, fallback |
-| Market data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `market_history.trades` projected from `market.events`; candle queries read committed rows |
+| Market data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | trades, minute candles and symbol watermarks projected atomically from `market.events`; candle queries read committed rows |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 
 ## Transport rationale and evolution seam

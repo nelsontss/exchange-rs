@@ -15,3 +15,5 @@ done
 address=$(docker port "$db" 5432/tcp)
 export PRIVATE_HISTORY_TEST_DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@$address/postgres"
 cargo test -p private-market-data --lib retention_survives_migration_restart_and_replay -- --ignored
+export MARKET_HISTORY_TEST_DATABASE_URL="$PRIVATE_HISTORY_TEST_DATABASE_URL"
+cargo test -p market-data --lib candle_retention_and_replay -- --ignored

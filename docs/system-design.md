@@ -172,7 +172,7 @@ flowchart LR
 | Pod → Kafka | Kafka protocol, protobuf (`market.events`, `private.reports`, `engine.wal.commands`) | TCP | async projections and WAL fallback; acks=all, idempotent |
 | Kafka → private market-data service | Kafka protocol, `private.reports` | TCP | live WS consumer at end offsets + durable history consumer (stable group, earliest); ACL-isolated |
 | Kafka → market-data consumers | Kafka protocol, `market.events` / `engine.wal.commands` | TCP | live public consumer + durable Trade history consumer (stable group, earliest); archive/replay future |
-| Market data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `market_history.trades` read model; history consumer commits offsets after DB write; candle queries read committed rows |
+| Market data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | trade and one-minute candle projections; history consumer commits offsets after DB write; candle queries read committed rows |
 | Control plane → gateway/pods | gRPC or HTTP watch | TCP | symbol→pod map, epoch, config; cached |
 | Identity → gateway/private market-data | HTTPS/HTTP JWKS | TCP | offline JWT verification keys cached by verifiers; identity not on ack path |
 | Private market-data → PostgreSQL | SQLx/PostgreSQL protocol | TCP | `private_history.orders` read model; history consumer commits Kafka offset after DB tx; REST queries read committed rows |
@@ -390,7 +390,10 @@ That is the explicit trade.
 - **Archive** consumes `market.events` (and optionally `private.reports` under
   ACL) into the cold DB. It is idempotent and commits offsets after the DB
   write.
-- **Candles** are computed by `market-data` from PostgreSQL `market_history.trades` for `GET /v1/candles/{symbol}`; charts/analytics can also aggregate `market.events` downstream.
+- **Candles** are materialized at one-minute resolution by `market-data` in the
+  same atomic write as the trade and per-symbol public offset watermark.
+  Raw trades expire after 24 hours and completed minute buckets after 365 days
+  by default. Higher intervals are derived on request from these minutes.
 
 Kafka retention must cover the checkpoint interval plus the maximum tolerated
 consumer lag. It is not the engine's recovery source beyond the shipped offset.

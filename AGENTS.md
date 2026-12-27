@@ -157,7 +157,9 @@ WebSocket events on `/v1/ws/market` (dedupes repeated Kafka records by
 snapshot resync after restart/gaps; no snapshot push/`after` replay; slow
 consumers close `1013`). A separate durable consumer group
 (`MARKET_DATA_HISTORY_GROUP_ID`, `MARKET_DATA_DATABASE_URL`) projects `Trade`
-events idempotently into PostgreSQL `market_history.trades` with schema
+events atomically into PostgreSQL `market_history.trades` (24h) and
+`market_history.candles_1m` (365 days) with durable per-symbol
+`trade_watermarks`. Larger intervals derive from minutes. The service applies schema
 migrations in `apps/market-data/migrations/` and serves public OHLCV queries at
 `GET /v1/candles/{symbol}?interval=&from=&to=&limit=` (interval 1m/5m/15m/1h/4h/1d,
 UTC buckets, empty buckets omitted, no fills/raw event table).
@@ -183,7 +185,9 @@ PostgreSQL in a transaction, commits offsets after DB commit, and projects
 by monotonic `(command_seq, report_index)`; Reject ignored; no fills/raw tables).
 Filled and cancelled orders expire after 24 hours by default. Keep
 `private_history.projection_watermarks` per participant and symbol across cleanup.
-Run `./scripts/test-private-retention.sh` for the disposable PostgreSQL test.
+Each PostgreSQL retention period accepts zero for unlimited history.
+Skip the cleanup worker when all policies for its service are disabled.
+Run `./scripts/test-history-retention.sh` for the disposable PostgreSQL test.
 REST `GET /v1/orders/{order_id}?symbol=...` and
 `GET /v1/orders?symbol=&status=&after=&limit=` are served by
 `private-market-data` with JWT `read` scope, participant isolation, opaque

@@ -7,6 +7,7 @@ mod engine;
 mod hub;
 mod ingest;
 mod market;
+mod retention;
 mod store;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 pub use api::router;
 pub use config::MarketDataConfig;
 pub use hub::Hub;
+pub use retention::RetentionConfig;
 pub use store::{MarketHistoryStore, TradeHistoryQueries};
 
 /// Starts the always-on Kafka consumer assigned at current end offsets.

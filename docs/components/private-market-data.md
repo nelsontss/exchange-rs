@@ -213,6 +213,9 @@ Back up history before the first deployment if older rows are needed.
 | `HISTORY_CLEANUP_BATCH_DELAY_MS` | 100 |
 | `HISTORY_CLEANUP_MAX_BATCHES` | 20 |
 
+Set `PRIVATE_DATA_CLOSED_ORDER_RETENTION_HOURS=0` to retain closed orders
+indefinitely and skip the private cleanup worker. Active orders never expire.
+
 ## REST order queries
 
 Served by the same Axum router and `exchange-auth` verifier as the WebSocket,

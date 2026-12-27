@@ -114,8 +114,16 @@ Set `ENGINE_POD_KAFKA_BROKERS` to enable Kafka; `ENGINE_POD_KAFKA_TOPIC`
 defaults to `engine.wal.commands`, `ENGINE_POD_KAFKA_MARKET_TOPIC` to
 `market.events` and `ENGINE_POD_KAFKA_PRIVATE_TOPIC` to `private.reports`.
 `market-data` also uses `MARKET_DATA_DATABASE_URL` (schema `market_history`) and
-`MARKET_DATA_HISTORY_GROUP_ID` for durable public trade history and candle
-queries.
+`MARKET_DATA_HISTORY_GROUP_ID` for durable public history. Trades are kept
+for 24 hours and one-minute candles for 365 days by default. Higher intervals
+are derived from those minutes.
+
+Set any of `PRIVATE_DATA_CLOSED_ORDER_RETENTION_HOURS`,
+`MARKET_DATA_TRADE_RETENTION_HOURS` or `MARKET_DATA_CANDLE_RETENTION_DAYS`
+to `0` to keep that PostgreSQL history indefinitely. Recreate the affected
+services to apply changes. Disabling cleanup cannot restore deleted rows.
+Keep `HISTORY_CLEANUP_*` values positive.
+
 WAL records are binary frames keyed by symbol and are at-least-once
 (dedupe/recover by `symbol_seq`). Market events are public-safe protobuf records
 with generated contiguous public offsets (deduped by `(symbol, offset)`);

@@ -36,9 +36,9 @@ market-data process
   │    ├─ always fans out live events to WS subscribers
   │    └─ applies events to loaded books / buffers while loading
   ├─ Durable history consumer (stable group, earliest)
-  │    └─ Trade events -> PostgreSQL market_history.trades (commit after write)
+  │    └─ Trade events -> PostgreSQL trades + minute candles + watermarks
   ├─ REST GET /v1/book/{symbol}?depth=20  -> lazy gRPC snapshot + local book
-  ├─ REST GET /v1/candles/{symbol}        -> OHLCV from trade history
+  ├─ REST GET /v1/candles/{symbol}        -> OHLCV from minute candles
   ├─ WS GET /v1/ws/market                 -> live-only delta/trade/pong/error
   └─ GET /v1/health
 ```
@@ -174,25 +174,29 @@ Behavior and isolation:
 
 Public trade history uses a separate durable consumer and PostgreSQL read model:
 
-- Schema migration `apps/market-data/migrations/0001_market_history.sql`
-  creates `market_history.trades` keyed by `(symbol, event_offset)` with an index on
-  `(symbol, ts_micros, offset)`. No raw event archive or candle table is stored.
-- The history consumer (`ingest/history.rs`) subscribes with stable group
-  `MARKET_DATA_HISTORY_GROUP_ID` (default `market-data-history`), earliest
-  reset, manual offset commit only after the DB insert/skip, and retries DB
-  failures on the current record. It inserts `Trade` events with
-  `ON CONFLICT (symbol, offset) DO NOTHING`; `LevelChanged`/`BboChanged` events
-  advance offsets without DB writes. Malformed records are logged and skipped.
-- `GET /v1/candles/{symbol}?interval=1m&from=&to=&limit=` (public) aggregates
-  trade buckets in PostgreSQL: UTC-aligned integer-microsecond buckets,
-  `open`/`close` by `(ts_micros, offset)`, high/low/sum volume, chronological
-  ascending, empty buckets omitted. Supported intervals: `1m`, `5m`, `15m`,
-  `1h`, `4h`, `1d`; default limit 200, max 1000. Errors: `400 invalid_request`,
-  `404 unknown_symbol`, `503 service_unavailable`.
-- Runtime DB failure only affects history projection/candle queries; live WS
-  and lazy book snapshots still work from in-memory/engine state. The history
-  consumer uses `PRIVATE`-style at-least-once offset handling; duplicate
-  `market.events` records are absorbed by `(symbol, offset)`.
+- The durable consumer uses `MARKET_DATA_HISTORY_GROUP_ID`, earliest reset
+  and manual offset commits. Non-trades advance Kafka offsets without a write.
+  Malformed records are logged and skipped. Database failures retry the current
+  report independently of the live consumer.
+- One SQL statement advances `market_history.trade_watermarks` per symbol,
+  inserts the trade into `market_history.trades` and updates the UTC minute
+  in `market_history.candles_1m`. Repeated or lower offsets make no changes.
+  This relies on ordered symbol-keyed delivery. Keep the watermark even after
+  expiry. A deliberate full rebuild requires a fresh projection and source data.
+- The first migration backfills all available minutes and seeds offsets before
+  cleanup starts. Stop older history writers before upgrading. Back up raw
+  trades first if you need to keep them beyond the retention window.
+- The cleanup worker runs immediately and then every five minutes by default.
+  Each table gets up to 20 batches of 1,000 rows per cycle, with 100 ms between
+  batches. It skips locked rows. Raw trades become eligible 24 hours after
+  their timestamps and minutes 365 days after the bucket ends. Cleanup delays
+  or backlogs can extend physical retention. Set either period to `0` to
+  disable its expiry. With both at `0`, the cleanup worker stays off.
+- REST aggregates only nonempty minutes. Open and close follow timestamp then
+  offset order within a minute. Larger buckets use the first open, maximum
+  high, minimum low, last close and summed volume. All values use integer
+  ticks and lots. See the [API contract](../api.md#47-price-history) for
+  partially covered minutes.
 
 ## Consumer archetypes (future)
 

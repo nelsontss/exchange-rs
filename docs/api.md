@@ -472,9 +472,12 @@ at-least-once `market.events` stream:
 - Query errors: `400 invalid_request` (bad interval/timestamp/limit or
   `from >= to`), `404 unknown_symbol`, `503 service_unavailable` if the
   history store is unavailable.
-- Backed by durable `market_history.trades` rows keyed by `(symbol, event_offset)`.
-  Candles may lag live trades by consumer lag and are not persisted as a
-  separate resource.
+- PostgreSQL retains trades for 24 hours and one-minute candles for 365 days
+  by default. Larger intervals are calculated from UTC minutes. Candles can
+  lag live trades by consumer lag. The current minute can change.
+- For bounds that cut through a minute's trades, only retained raw trades
+  within the requested range contribute to that boundary minute. For older
+  history, use minute-aligned bounds to avoid losing a partial minute.
 
 ## 5. Public market-data WebSocket
 

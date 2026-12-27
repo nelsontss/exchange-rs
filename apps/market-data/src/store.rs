@@ -72,7 +72,7 @@ pub trait TradeHistoryQueries: Send + Sync {
 /// PostgreSQL-backed public trade history and candle read model.
 #[derive(Clone)]
 pub struct MarketHistoryStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 impl MarketHistoryStore {
@@ -83,12 +83,21 @@ impl MarketHistoryStore {
             .connect(database_url)
             .await
             .map_err(|error| format!("connect to market history PostgreSQL: {error}"))?;
-        for migration in [include_str!("../migrations/0001_market_history.sql")] {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('market_history.migrations'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for migration in [
+            include_str!("../migrations/0001_market_history.sql"),
+            include_str!("../migrations/0002_minute_candles.sql"),
+        ] {
             sqlx::raw_sql(migration)
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|error| format!("apply market history schema: {error}"))?;
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(Self { pool })
     }
 
@@ -129,63 +138,32 @@ impl MarketHistoryStore {
                 ));
             }
         };
-        sqlx::query(
-            "INSERT INTO market_history.trades \
-             (symbol, event_offset, command_seq, ts_micros, price_ticks, quantity_lots, taker_side) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (symbol, event_offset) DO NOTHING",
-        )
-        .bind(&event.symbol)
-        .bind(offset)
-        .bind(command_seq)
-        .bind(event.ts_micros)
-        .bind(trade.price_ticks)
-        .bind(quantity_lots)
-        .bind(taker_side)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(include_str!("sql/project_trade.sql"))
+            .bind(&event.symbol)
+            .bind(offset)
+            .bind(command_seq)
+            .bind(event.ts_micros)
+            .bind(trade.price_ticks)
+            .bind(quantity_lots)
+            .bind(taker_side)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     async fn candles_inner(&self, query: CandleQuery) -> Result<Vec<Candle>, StoreError> {
-        let rows = sqlx::query(
-            "WITH filtered AS ( \
-                 SELECT ts_micros, event_offset, price_ticks, quantity_lots, \
-                        (ts_micros / $2::bigint) * $2::bigint AS bucket \
-                 FROM market_history.trades \
-                 WHERE symbol = $1 \
-                   AND ts_micros >= $3::bigint \
-                   AND ts_micros < $4::bigint \
-             ), ranked AS ( \
-                 SELECT bucket, price_ticks, quantity_lots, \
-                        ROW_NUMBER() OVER ( \
-                            PARTITION BY bucket \
-                            ORDER BY ts_micros ASC, event_offset ASC \
-                        ) AS rn_first, \
-                        ROW_NUMBER() OVER ( \
-                            PARTITION BY bucket \
-                            ORDER BY ts_micros DESC, event_offset DESC \
-                        ) AS rn_last \
-                 FROM filtered \
-             ) \
-             SELECT bucket, \
-                    MAX(price_ticks) FILTER (WHERE rn_first = 1) AS open_ticks, \
-                    MAX(price_ticks) AS high_ticks, \
-                    MIN(price_ticks) AS low_ticks, \
-                    MAX(price_ticks) FILTER (WHERE rn_last = 1) AS close_ticks, \
-                    CAST(SUM(quantity_lots) AS BIGINT) AS volume_lots \
-             FROM ranked \
-             GROUP BY bucket \
-             ORDER BY bucket DESC \
-             LIMIT $5::bigint",
-        )
-        .bind(&query.symbol)
-        .bind(query.interval_micros)
-        .bind(query.from_micros)
-        .bind(query.to_micros)
-        .bind(query.limit)
-        .fetch_all(&self.pool)
-        .await?;
+        const MINUTE: i64 = 60_000_000;
+        let floor = |ts: i64| ts.saturating_sub(ts.rem_euclid(MINUTE));
+        let rows = sqlx::query(include_str!("sql/candles.sql"))
+            .bind(&query.symbol)
+            .bind(query.interval_micros)
+            .bind(floor(query.from_micros))
+            .bind(query.to_micros)
+            .bind(query.from_micros)
+            .bind(floor(query.to_micros.saturating_sub(1)))
+            .bind(query.limit)
+            .fetch_all(&self.pool)
+            .await?;
         let mut candles = rows
             .iter()
             .map(|row| -> Result<Candle, StoreError> {

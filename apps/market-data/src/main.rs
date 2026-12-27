@@ -1,17 +1,22 @@
 use std::sync::Arc;
 
 use market_data::{
-    Hub, MarketDataConfig, MarketHistoryStore, router, start_history_consumer, start_kafka_consumer,
+    Hub, MarketDataConfig, MarketHistoryStore, RetentionConfig, router, start_history_consumer,
+    start_kafka_consumer,
 };
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let config = MarketDataConfig::from_env()?;
+    let retention = RetentionConfig::from_env()?;
     let history = Arc::new(MarketHistoryStore::connect_and_migrate(&config.database_url).await?);
     let hub = Arc::new(Hub::new(&config)?);
     let consumer = start_kafka_consumer(&config, hub.clone()).await?;
     let history_consumer = start_history_consumer(&config, history.clone()).await?;
+    let cleanup = retention
+        .enabled()
+        .then(|| tokio::spawn(history.clone().run_retention(retention)));
     let app = router(hub, history);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     let addr = listener.local_addr()?;
@@ -23,5 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     consumer.abort();
     history_consumer.abort();
+    if let Some(cleanup) = cleanup {
+        cleanup.abort();
+    }
     Ok(())
 }
