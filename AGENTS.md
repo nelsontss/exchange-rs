@@ -55,7 +55,7 @@ silently following one.
 ```
 Cargo.toml            virtual workspace (edition 2024, resolver 3, shared lints/deps)
 crates/               reusable library crates
-  exchange-telemetry/ optional anonymous per-process operation rates for the local service map
+  exchange-telemetry/ optional anonymous per-process operation rates for the local and AWS service maps
   exchange-domain/    pure domain types, no I/O, no async runtime, no wire types
   exchange-proto/     protobuf / gRPC wire contract shared across apps
   exchange-api/       client JSON message builders + shared WebSocket session helpers

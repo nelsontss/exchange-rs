@@ -572,7 +572,7 @@ No Docker socket is mounted in a container. Rate files older than 25 seconds
 are ignored. The browser hides snapshots older than 35 seconds. The diagram
 shows the public ingress for context, even when running locally without a
 tunnel. Bootstrap jobs and developer tools such as Kafka UI are outside the
-trading path. The default stack and AWS deployment do not enable collection.
+trading path. The default local stack omits collection. The [AWS demo](deployment.md#github-pages-showcase) enables it.
 
 ## Public trading terminal
 

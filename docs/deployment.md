@@ -27,6 +27,17 @@ check disables launch but leaves the preview and documentation available.
 This checks market data availability only. If the Pages hostname changes,
 update the workflow, links, smoke test and Nginx CORS origin together.
 
+The AWS bundle enables `compose.metrics.yaml` and installs
+`exchange-metrics.service` on the host. It samples Docker stats and
+[anonymous service counters](local-dev.md#interactive-architecture-preview)
+independently of page traffic. The page polls `/showcase/metrics.json`
+over HTTPS every ten seconds. Anyone can read this endpoint without a login.
+CORS permits the Pages origin and does not authenticate clients. Nginx
+mounts the output directory read-only. Keep Docker access on the host.
+Only aggregate CPU, memory, block I/O totals, operation rates, fixed service
+names and a timestamp belong in this file. The WAL and checkpoints share
+engine resources in this deployment.
+
 ### First deployment
 
 1. Review the [AWS setup and costs](../deploy/aws/README.md). In AWS CloudShell,

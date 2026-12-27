@@ -303,7 +303,9 @@ function readings() {
   table.replaceChildren();
   if (!data) {
     table.textContent =
-      selected === "wal" ? "Included in engine metrics" : "No container sample";
+      selected === "wal" || (selected === "s3" && measurements.tunnel)
+        ? "Included in engine metrics"
+        : "No container sample";
     return;
   }
   const list = document.createElement("dl");
@@ -341,7 +343,7 @@ function renderSnapshot(snapshot) {
       ? data.ops.toFixed(1) + " ops/s"
       : Number.isFinite(data?.cpu)
         ? data.cpu.toFixed(1) + "% CPU"
-        : id === "wal"
+        : id === "wal" || (id === "s3" && measurements.tunnel)
           ? "Engine disk"
           : "No sample";
   }

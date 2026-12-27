@@ -22,8 +22,9 @@ if [[ -f active && $(cat active) == "$id $url" ]]; then
   exit 0
 fi
 python3 configure.py "$url"
+install -d -m 755 .dev/metrics/public
 # Regenerate interpolated configuration on the host. Never upload secrets.
-stack=(docker compose -p exchange-rs-prod -f compose.prod.yaml -f tuning.yaml -f images.yaml --env-file .env.prod)
+stack=(docker compose -p exchange-rs-prod -f compose.prod.yaml -f tuning.yaml -f compose.metrics.yaml -f images.yaml --env-file .env.prod)
 "${stack[@]}" up -d --no-build --pull never --wait --wait-timeout 360 exchange-ui
 curl -fsS --retry 10 --retry-all-errors --retry-delay 3 --max-time 10 \
   http://127.0.0.1:3000/v1/book/BTC-USD -o /dev/null
@@ -31,6 +32,12 @@ python3 configure.py bots
 "${stack[@]}" --profile simulator up -d --no-build --pull never --no-deps market-simulator
 curl -fsS --retry 10 --retry-all-errors --retry-delay 5 --max-time 10 \
   "$url/v1/book/BTC-USD" -o /dev/null
+# Separate lifecycle from the trading services. A failed sample must not
+# make the exchange unavailable.
+install -m 644 exchange-metrics.service /etc/systemd/system/exchange-metrics.service
+systemctl daemon-reload
+systemctl enable exchange-metrics.service
+systemctl restart exchange-metrics.service
 printf '%s %s\n' "$id" "$url" >ready
 aws s3 cp ready "$STORE/status" --only-show-errors
 mv ready active
