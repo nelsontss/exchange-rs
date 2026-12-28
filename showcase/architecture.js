@@ -329,9 +329,33 @@ function readings() {
   }
 }
 
+function renderDisk(disk) {
+  const panel = document.querySelector(".disk");
+  panel.hidden = true;
+  if (!disk) return;
+  const { totalMiB, usedMiB, availableMiB, usedPercent } = disk;
+  if (
+    ![totalMiB, usedMiB, availableMiB, usedPercent].every(
+      (v) => Number.isFinite(v) && v >= 0,
+    ) ||
+    !totalMiB ||
+    usedMiB > totalMiB ||
+    availableMiB > totalMiB ||
+    usedPercent > 100
+  )
+    return;
+  const gib = (mib) => (mib / 1024).toFixed(2);
+  const meter = document.querySelector("#disk-usage");
+  meter.value = usedPercent;
+  document.querySelector("#disk-summary").textContent =
+    `${usedPercent.toFixed(1)}% used · ${gib(availableMiB)} GiB available of ${gib(totalMiB)} GiB`;
+  panel.hidden = false;
+}
+
 function renderSnapshot(snapshot) {
   const age = Date.now() - snapshot?.sampledAt;
   const fresh = age >= -5000 && age < 35000 && snapshot?.services;
+  renderDisk(fresh ? snapshot.disk : null);
   measurements = fresh ? snapshot.services : {};
   document.querySelector("#sample").textContent =
     fresh && Object.keys(measurements).length

@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -64,7 +65,21 @@ def collect(project, tunnel):
             data[name] = measure(row, name, now)
         except (KeyError, ValueError):
             continue
-    return {"sampledAt": int(now * 1000), "services": data}
+    snapshot = {"sampledAt": int(now * 1000), "services": data}
+    # The AWS root filesystem holds Docker volumes and release staging files.
+    # Available space excludes reserved blocks and can be less than total - used.
+    try:
+        total, used, available = shutil.disk_usage("/")
+    except OSError:
+        return snapshot
+    if total > 0:
+        snapshot["disk"] = {
+            "totalMiB": total // 2**20,
+            "usedMiB": used // 2**20,
+            "availableMiB": available // 2**20,
+            "usedPercent": round(100 * used / total, 2),
+        }
+    return snapshot
 
 
 def publish(snapshot):

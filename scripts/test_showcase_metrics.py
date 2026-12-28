@@ -19,6 +19,19 @@ class MetricsTest(unittest.TestCase):
         self.row = {"CPUPerc": "110.3%", "MemUsage": "1.25GiB / 2GiB",
                     "BlockIO": "1.049MB / 2MiB", "ID": "private"}
 
+    @patch.object(metrics, "docker", return_value="")
+    @patch.object(metrics.shutil, "disk_usage")
+    def test_host_disk_respects_reserved_blocks(self, usage, _docker):
+        usage.return_value = (16 << 30, 10 << 30, 5 << 30)
+        result = metrics.collect("test", False)
+        usage.assert_called_once_with("/")
+        self.assertEqual(result["disk"], {"totalMiB": 16384, "usedMiB": 10240,
+                                          "availableMiB": 5120, "usedPercent": 62.5})
+        usage.side_effect = OSError()
+        result = metrics.collect("test", False)
+        self.assertNotIn("disk", result)
+        self.assertIn("services", result)
+
     def test_numeric_fields_only(self):
         self.rate.write_text("0")
         sample = metrics.measure(self.row, "engine-pod", self.rate.stat().st_mtime)

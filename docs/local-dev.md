@@ -565,7 +565,8 @@ counts live commands after application, the simulator counts outbound order
 and cancel attempts, and each live feed counts incoming messages before
 deduplication. Windows are independent. These rates are not additive.
 
-The host sampler reads Docker CPU (100% per core), memory and cumulative
+The host disk meter measures the sampler host’s root filesystem, which can
+differ from Docker Desktop’s virtual disk. The host sampler reads Docker CPU (100% per core), memory and cumulative
 block I/O. It serves only numeric measurements, a timestamp and known service
 names through the read-only Nginx mount at `/showcase/metrics.json`.
 No Docker socket is mounted in a container. Rate files older than 25 seconds

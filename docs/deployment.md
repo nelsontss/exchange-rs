@@ -34,8 +34,12 @@ independently of page traffic. The page polls `/showcase/metrics.json`
 over HTTPS every ten seconds. Anyone can read this endpoint without a login.
 CORS permits the Pages origin and does not authenticate clients. Nginx
 mounts the output directory read-only. Keep Docker access on the host.
-Only aggregate CPU, memory, block I/O totals, operation rates, fixed service
-names and a timestamp belong in this file. The WAL and checkpoints share
+The `disk` field reports the root filesystem’s total, used and available MiB
+and percent used. This capacity is shared by Docker, Kafka, PostgreSQL and
+release staging. The ARM64 build logs the staging bytes needed for each release
+before accounting for newly loaded image layers. Individual service disk
+counters measure cumulative I/O, not available space. Keep the public data
+limited to aggregate measurements, fixed service names and a timestamp. The WAL and checkpoints share
 engine resources in this deployment.
 
 ### First deployment

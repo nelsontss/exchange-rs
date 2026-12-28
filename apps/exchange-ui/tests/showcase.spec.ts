@@ -69,6 +69,12 @@ test("service map supports hover, pinned details, keyboard and stale samples", a
         headers,
         json: {
           sampledAt: Date.now() - age,
+          disk: {
+            totalMiB: 16384,
+            usedMiB: 10240,
+            availableMiB: 5120,
+            usedPercent: 62.5,
+          },
           services: {
             "engine-pod": { ops: 36.4, cpu: 1.75, memory: 8 },
             "market-data": { ops: 0, cpu: 0, memory: 4 },
@@ -108,6 +114,10 @@ test("service map supports hover, pinned details, keyboard and stale samples", a
     );
     expect(new Set(rows).size).toBe(1);
   }
+  await expect(page.locator("#disk-summary")).toHaveText(
+    "62.5% used · 5.00 GiB available of 16.00 GiB",
+  );
+  await expect(page.locator("#disk-usage")).toHaveJSProperty("value", 62.5);
   await expect(readings).toContainText("36.40");
   await expect(readings).toContainText("1.75%");
   await expect(page.locator("#wires path.active")).toHaveCount(7);
@@ -150,6 +160,7 @@ test("service map supports hover, pinned details, keyboard and stale samples", a
   age = 60000;
   await page.clock.fastForward(10000);
   await expect(page.locator("#sample")).toHaveText("Metrics unavailable");
+  await expect(page.locator(".disk")).toBeHidden();
   await expect(readings).not.toContainText("36.40");
   await expect(page.locator("#launch")).toHaveAttribute("href", /BTC-USD$/);
 });

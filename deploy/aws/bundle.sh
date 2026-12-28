@@ -27,3 +27,5 @@ plugin=$(docker info --format '{{range .ClientInfo.Plugins}}{{if eq .Name "compo
 cp -L "$plugin" "$out/compose"
 file "$out/compose" | grep -qi 'ELF.*aarch64'
 tar -C "$out" -czf bundle.tgz .
+# Both copies coexist on the VM until docker load finishes.
+echo "Release staging bytes (archive + extracted files): $(($(stat -c %s bundle.tgz) + $(du -sb "$out" | cut -f1)))"

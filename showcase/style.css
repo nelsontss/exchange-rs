@@ -267,6 +267,34 @@ footer {
 #sample {
   font-family: ui-monospace, monospace;
 }
+.disk:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  padding: 0 clamp(14px, 2vw, 24px);
+  color: #bed1dc;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.disk meter {
+  flex: 1;
+  min-width: 90px;
+  height: 14px;
+}
+.disk meter::-webkit-meter-bar {
+  background: #29414c;
+  border: none;
+}
+.disk meter::-webkit-meter-optimum-value {
+  background: #65dcb6;
+}
+.disk meter::-webkit-meter-suboptimum-value {
+  background: #ffcb86;
+}
+.disk meter::-webkit-meter-even-less-good-value {
+  background: #ff8989;
+}
 #map {
   display: grid;
   position: relative;

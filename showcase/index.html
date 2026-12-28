@@ -84,6 +84,18 @@
               <span>Service map</span
               ><span id="sample">Waiting for metrics</span>
             </div>
+            <div class="disk" hidden>
+              <label for="disk-usage">Host disk</label>
+              <meter
+                id="disk-usage"
+                min="0"
+                max="100"
+                low="75"
+                high="90"
+                optimum="0"
+              ></meter>
+              <span id="disk-summary"></span>
+            </div>
             <div id="map" role="group" aria-label="Exchange architecture">
               <svg aria-hidden="true" id="wires">
                 <defs>
