@@ -15,9 +15,10 @@ on this demo VM. Protect main and use synthetic accounts only.
   transfers, taxes and other usage can add charges. Configure a billing alert.
   There is no hard $2 cap.
 - Review [the benchmark](../../docs/t4g-small-benchmark.md). This deployment
-  updates synthetic prices every 2.5 seconds, reprices quotes every 5 seconds
-  and targets one IOC order every 5 seconds on average. Quotes are refreshed
-  after 30 seconds at the next reprice. Monitor disk growth and resting orders. The encrypted disk survives reboots and
+  updates synthetic prices every 1.25 seconds, reprices quotes every 2.5 seconds
+  and targets one IOC order every 2.5 seconds on average. Quotes are refreshed
+  after 15 seconds at the next reprice. Monitor disk growth and resting orders.
+  The encrypted disk survives reboots and
   deployments but is deleted on termination. There are no automated backups.
 - Ensure CloudShell permissions for IAM, EC2, S3, SSM public parameters and
   CloudFormation. The stack reuses a GitHub OIDC provider when present.
